@@ -1,5 +1,6 @@
 {
   lib,
+  libpq,
   writeShellApplication,
   postgresql,
   python3,
@@ -72,7 +73,7 @@ writeShellApplication {
     if b"\0" in password:
         sys.exit(f"{role}: password secret contains a NUL byte")
 
-    pq = c.CDLL("${lib.getLib postgresql}/lib/libpq.so.5")
+    pq = c.CDLL("${lib.getLib libpq}/lib/libpq.so.5")
     pq.PQconnectdb.argtypes = [c.c_char_p]
     pq.PQconnectdb.restype = c.c_void_p
     pq.PQstatus.argtypes = [c.c_void_p]

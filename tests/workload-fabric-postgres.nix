@@ -12,7 +12,7 @@
         system.stateVersion = "24.11";
         services.postgresql = {
           enable = true;
-          package = postgresql;
+          package = postgresql.withPackages (_: []);
         };
         services.infernix.workloadFabric.postgres = {
           enable = true;

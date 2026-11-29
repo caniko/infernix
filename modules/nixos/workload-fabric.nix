@@ -900,8 +900,7 @@ in
   (mkIf (cfg.enable && pgCfg.enable) {
     systemd.services.infernix-workload-migrate = {
       after = [ "postgresql.service" "postgresql-setup.service" ];
-      requires = [ "postgresql.service" ];
-      wants = [ "postgresql-setup.service" ];
+      requires = [ "postgresql.service" "postgresql-setup.service" ];
       serviceConfig = mkIf (pgCfg.ownerRole == workerUser) {
         User = lib.mkDefault workerUser;
         Group = lib.mkDefault workerUser;

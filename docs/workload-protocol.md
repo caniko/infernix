@@ -257,6 +257,11 @@ database owned by `infernix-worker` and reconciles grants in `public`. Override
 migration search path to match; migrations must create objects as `ownerRole`
 to inherit the default grants.
 
+When adopting an existing ledger, setup updates database ownership and grants
+`USAGE` and `CREATE` on the schema to `ownerRole`. It does not change existing
+table owners. Before running migrations, set `ownerRole` to the existing table
+owner or transfer ownership of the tables to `ownerRole`.
+
 Each `workers.<name>` entry gets a login role named `infernix_workload_<name>`
 unless `role` overrides it. Set `passwordFile` to a runtime path outside the
 Nix store that `postgres` can read. Setup strips one trailing newline, warns

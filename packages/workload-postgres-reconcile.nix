@@ -116,11 +116,12 @@ writeShellApplication {
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: worker: "ensure_worker ${lib.escapeShellArgs [worker.role name (toString worker.passwordFile)]}")
         workers)}
 
-    for role in ${lib.escapeShellArgs grantRoles}; do
+    grant_role() {
+      local role="$1" exists
       exists=$(role_exists "$role")
       if [[ -z "$exists" ]]; then
         printf '%s: role %s absent; its grants are deferred to the next setup run\n' "$db" "$role" >&2
-        continue
+        return
       fi
       sql -d "$db" -v db="$db" -v schema="$schema" -v owner="$owner" -v role="$role" <<'SQL'
     GRANT CONNECT ON DATABASE :"db" TO :"role";
@@ -132,6 +133,8 @@ writeShellApplication {
     ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA :"schema"
       GRANT USAGE, SELECT ON SEQUENCES TO :"role";
     SQL
-    done
+    }
+
+    ${lib.concatMapStringsSep "\n" (role: "grant_role ${lib.escapeShellArg role}") grantRoles}
   '';
 }

@@ -191,8 +191,7 @@ in
   assert lib.hasSuffix "/bin/infernix-workload-postgres-reconcile" setup.script;
   assert setup.serviceConfig.User == "postgres";
   assert lib.all (unit: builtins.elem unit migrate.after) ["postgresql.service" "postgresql-setup.service"];
-  assert builtins.elem "postgresql.service" migrate.requires;
-  assert builtins.elem "postgresql-setup.service" migrate.wants;
+  assert lib.all (unit: builtins.elem unit migrate.requires) ["postgresql.service" "postgresql-setup.service"];
   assert migrate.serviceConfig.User == "infernix-worker";
   assert migrate.serviceConfig.Group == "infernix-worker";
   assert lib.all (a: a.assertion) ledger.assertions;
@@ -222,6 +221,7 @@ in
   assert builtins.pathExists self.lib.animationPrefetchScript;
     pkgs.runCommand "infernix-runtime-modules-check" {} ''
       test -x ${helperGuardScript}
+      test -x ${setup.serviceConfig.ExecStart}
       grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
       grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
       touch "$out"

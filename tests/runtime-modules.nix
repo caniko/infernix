@@ -1,5 +1,5 @@
 # NixOS module evaluation tests for comfyui.memoryGuard, gpuAdmission,
-# animationWorker, and rhubarb-lip-sync packaging.
+# animationWorker, workload fabric PostgreSQL, and rhubarb-lip-sync packaging.
 {
   pkgs,
   nixpkgs,
@@ -104,6 +104,32 @@
     };
   };
 
+  postgresHost = extra:
+    evalHost {
+      imports = [extra];
+      boot.loader.grub.devices = ["nodev"];
+      fileSystems."/" = {
+        device = "/dev/fixture";
+        fsType = "ext4";
+      };
+      services.postgresql.enable = lib.mkDefault true;
+      services.infernix.workloadFabric.postgres.enable = true;
+    };
+  ledger = postgresHost {};
+  combined = postgresHost {
+    services.infernix.workloadFabric = {
+      enable = true;
+      package = pkgs.hello;
+      databaseUrl = "postgres:///infernix_workload?host=/run/postgresql";
+      postgres.workers.fixture.passwordFile = "/run/secrets/fixture";
+    };
+  };
+  migrate = combined.systemd.services.infernix-workload-migrate;
+  setup = combined.systemd.services.postgresql-setup;
+  postgresCfg = combined.services.infernix.workloadFabric.postgres;
+  failsPostgresAssertion = snippet: extra:
+    lib.any (a: !a.assertion && lib.hasInfix snippet a.message) (postgresHost extra).assertions;
+
   rhubarbPkg = self.packages.${system}.rhubarb-lip-sync;
   helperGuardScript = self.lib.mkComfyuiMemoryGuard {
     inherit pkgs;
@@ -157,6 +183,36 @@ in
   assert animationWorkerCfg.systemd.timers ? infernix-staging-janitor;
   assert builtins.elem "infernix-workload-database-env.service" animationWorkerCfg.systemd.services.infernix-workerd.requires;
   assert builtins.elem "infernix-animation-provision.service" animationWorkerCfg.systemd.services.infernix-workerd.after;
+  # PostgreSQL works on a combined host and on a standalone ledger.
+  assert lib.all (a: a.assertion) combined.assertions;
+  assert combined.services.postgresql.ensureDatabases == ["infernix_workload"];
+  assert map (role: role.name) combined.services.postgresql.ensureUsers == ["infernix-worker"];
+  assert postgresCfg.workers.fixture.role == "infernix_workload_fixture";
+  assert lib.hasSuffix "/bin/infernix-workload-postgres-reconcile" setup.script;
+  assert setup.serviceConfig.User == "postgres";
+  assert lib.all (unit: builtins.elem unit migrate.after) ["postgresql.service" "postgresql-setup.service"];
+  assert lib.all (unit: builtins.elem unit migrate.requires) ["postgresql.service" "postgresql-setup.service"];
+  assert migrate.serviceConfig.User == "infernix-worker";
+  assert migrate.serviceConfig.Group == "infernix-worker";
+  assert lib.all (a: a.assertion) ledger.assertions;
+  assert !(ledger.systemd.services ? infernix-workerd);
+  assert !(ledger.systemd.services ? infernix-workload-migrate);
+  assert failsPostgresAssertion "requires services.postgresql.enable" {services.postgresql.enable = false;};
+  assert failsPostgresAssertion "identifiers must match" {
+    services.infernix.workloadFabric.postgres.workers.fixture.role = "bad;role";
+  };
+  assert failsPostgresAssertion "worker roles must be unique" {
+    services.infernix.workloadFabric.postgres.workers = {
+      fixture = {};
+      duplicate.role = "infernix_workload_fixture";
+    };
+  };
+  assert failsPostgresAssertion "grant roles must not include ownerRole" {
+    services.infernix.workloadFabric.postgres.extraGrantRoles = ["infernix-worker"];
+  };
+  assert failsPostgresAssertion "outside the Nix store" {
+    services.infernix.workloadFabric.postgres.workers.fixture.passwordFile = "${builtins.storeDir}/not-a-runtime-secret";
+  };
   # rhubarb-lip-sync + lib exports
   assert rhubarbPkg.pname == "rhubarb-lip-sync";
   assert rhubarbPkg.version == "1.14.0";
@@ -165,6 +221,7 @@ in
   assert builtins.pathExists self.lib.animationPrefetchScript;
     pkgs.runCommand "infernix-runtime-modules-check" {} ''
       test -x ${helperGuardScript}
+      test -x ${setup.serviceConfig.ExecStart}
       grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
       grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
       touch "$out"

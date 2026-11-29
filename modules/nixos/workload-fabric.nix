@@ -7,6 +7,7 @@
 let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.services.infernix.workloadFabric;
+  pgCfg = cfg.postgres;
   imageRunnerCfg = config.services.infernix.imageRunner;
   gpuGateCfg = config.services.infernix.gpuGate;
   gpuGate = import ../../lib/gpu-gate.nix {inherit lib pkgs;};
@@ -391,10 +392,72 @@ let
     (
       cfg.databaseUrl != null
     ) "${cfg.databaseUrlEnv}=${cfg.databaseUrl}";
+
+  postgresWorkerSubmodule = types.submodule ({ name, ... }: {
+    options = {
+      role = mkOption {
+        type = types.str;
+        default = "infernix_workload_${name}";
+        description = "PostgreSQL LOGIN role for the worker; the default matches animationWorker.databaseUser.";
+      };
+
+      passwordFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          Runtime path outside the Nix store, readable by postgres. One trailing
+          newline is stripped. Null leaves the role's password unchanged.
+        '';
+      };
+    };
+  });
+
+  workerRoles = map (worker: worker.role) (lib.attrValues pgCfg.workers);
+  grantRoles = lib.unique (workerRoles ++ pgCfg.extraGrantRoles);
+  validPgIdentifier = value: builtins.match "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" value != null;
+  pgReconcileScript = pkgs.callPackage ../../packages/workload-postgres-reconcile.nix {
+    inherit (pgCfg) database schema ownerRole workers;
+    inherit grantRoles;
+    postgresql = config.services.postgresql.package;
+  };
 in
 {
   options.services.infernix.workloadFabric = {
     enable = mkEnableOption "the Infernix durable workload fabric worker";
+
+    postgres = {
+      enable = mkEnableOption "PostgreSQL ledger provisioning and worker role reconciliation";
+
+      database = mkOption {
+        type = types.str;
+        default = "infernix_workload";
+        description = "Name of the PostgreSQL ledger database.";
+      };
+
+      schema = mkOption {
+        type = types.str;
+        default = "public";
+        description = "Ledger schema in which to grant worker privileges.";
+      };
+
+      ownerRole = mkOption {
+        type = types.str;
+        default = workerUser;
+        description = "Role that owns the database and creates ledger objects during migrations.";
+      };
+
+      workers = mkOption {
+        type = types.attrsOf postgresWorkerSubmodule;
+        default = { };
+        description = "Managed PostgreSQL worker roles keyed by worker name.";
+      };
+
+      extraGrantRoles = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Existing PostgreSQL roles to grant ledger access to without managing their login or password.";
+      };
+    };
 
     package = mkOption {
       type = types.package;
@@ -795,6 +858,56 @@ in
   };
 
   config = lib.mkMerge [
+  (mkIf pgCfg.enable {
+    assertions = [
+      {
+        assertion = config.services.postgresql.enable;
+        message = "services.infernix.workloadFabric.postgres requires services.postgresql.enable.";
+      }
+      {
+        assertion = lib.all validPgIdentifier ([ pgCfg.database pgCfg.schema pgCfg.ownerRole ] ++ grantRoles);
+        message = "services.infernix.workloadFabric.postgres identifiers must match ^[A-Za-z_][A-Za-z0-9_-]{0,62}$.";
+      }
+      {
+        assertion = lib.length (lib.unique workerRoles) == lib.length workerRoles;
+        message = "services.infernix.workloadFabric.postgres worker roles must be unique.";
+      }
+      {
+        assertion = !(lib.elem pgCfg.ownerRole grantRoles);
+        message = "services.infernix.workloadFabric.postgres grant roles must not include ownerRole.";
+      }
+    ] ++ lib.mapAttrsToList
+      (name: worker: {
+        assertion = worker.passwordFile == null || (
+          let
+            path = toString worker.passwordFile;
+            relative = lib.removePrefix "/" path;
+          in
+          lib.path.subpath.isValid relative
+          && !(lib.hasPrefix ".${builtins.storeDir}/" "${lib.path.subpath.normalise relative}/")
+        );
+        message = "services.infernix.workloadFabric.postgres.workers.${name}.passwordFile must be a runtime path outside the Nix store without '..' components.";
+      })
+      pgCfg.workers;
+
+    services.postgresql = {
+      ensureDatabases = [ pgCfg.database ];
+      ensureUsers = [{ name = pgCfg.ownerRole; }];
+    };
+    systemd.services.postgresql-setup.script = lib.mkAfter (lib.getExe pgReconcileScript);
+  })
+
+  (mkIf (cfg.enable && pgCfg.enable) {
+    systemd.services.infernix-workload-migrate = {
+      after = [ "postgresql.service" "postgresql-setup.service" ];
+      requires = [ "postgresql.service" "postgresql-setup.service" ];
+      serviceConfig = mkIf (pgCfg.ownerRole == workerUser) {
+        User = lib.mkDefault workerUser;
+        Group = lib.mkDefault workerUser;
+      };
+    };
+  })
+
   (mkIf cfg.enable {
     assertions = [
       {

@@ -1718,6 +1718,11 @@
         nixosModule = self.nixosModules.default;
       };
 
+      workload-fabric-postgres = import ./tests/workload-fabric-postgres.nix {
+        inherit pkgs nixpkgs;
+        nixosModule = self.nixosModules.default;
+      };
+
       rhubarb-lip-sync-eval = let
         pkg = self.packages.${system}.rhubarb-lip-sync;
       in

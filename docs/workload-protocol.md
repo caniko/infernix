@@ -247,6 +247,30 @@ limited to staging, cache and model directories, the hub token as a systemd
 credential, and the device-gate lock (`/run/infernix/gpu/<device>.lock`, group
 `render`, mode 0660).
 
+## PostgreSQL ledger setup
+
+Enable `services.infernix.workloadFabric.postgres` on the ledger host alongside
+`services.postgresql.enable`. It works with or without a local workload worker.
+During `postgresql-setup.service`, it provisions the `infernix_workload`
+database owned by `infernix-worker` and reconciles grants in `public`. Override
+`database`, `ownerRole`, or `schema` if needed. Set the worker's connection and
+migration search path to match; migrations must create objects as `ownerRole`
+to inherit the default grants.
+
+Each `workers.<name>` entry gets a login role named `infernix_workload_<name>`
+unless `role` overrides it. Set `passwordFile` to a runtime path outside the
+Nix store that `postgres` can read. Setup strips one trailing newline, warns
+and skips an unreadable file, and fails on an empty password. A null path
+leaves the password unchanged. `extraGrantRoles` grants access to existing
+roles (for example, peer-authenticated clients); setup warns and defers missing
+roles without creating them.
+
+Setup grants schema usage, table select/insert/update and sequence usage/select
+on existing objects and future objects created by the owner. Removing an entry
+does not revoke grants or drop roles. PostgreSQL authentication, listener and
+firewall rules remain host policy. Rerun `postgresql-setup.service` to apply
+password rotations or deferred grants.
+
 ## GPU admission
 
 A worker on a shared desktop can refuse GPU work while the machine's owner uses

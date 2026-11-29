@@ -188,7 +188,7 @@ in
   assert combined.services.postgresql.ensureDatabases == ["infernix_workload"];
   assert map (role: role.name) combined.services.postgresql.ensureUsers == ["infernix-worker"];
   assert postgresCfg.workers.fixture.role == "infernix_workload_fixture";
-  assert lib.hasSuffix (lib.getExe postgresCfg.reconcilePackage) setup.script;
+  assert lib.hasSuffix "/bin/infernix-workload-postgres-reconcile" setup.script;
   assert setup.serviceConfig.User == "postgres";
   assert lib.all (unit: builtins.elem unit migrate.after) ["postgresql.service" "postgresql-setup.service"];
   assert builtins.elem "postgresql.service" migrate.requires;

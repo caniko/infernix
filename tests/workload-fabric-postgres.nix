@@ -25,7 +25,7 @@
       }
     ];
   };
-  reconcile = lib.getExe host.config.services.infernix.workloadFabric.postgres.reconcilePackage;
+  setup = host.config.systemd.services.postgresql-setup.serviceConfig.ExecStart;
   customSchemaHost = host.extendModules {
     modules = [
       {
@@ -37,7 +37,7 @@
       }
     ];
   };
-  reconcileCustom = lib.getExe customSchemaHost.config.services.infernix.workloadFabric.postgres.reconcilePackage;
+  setupCustom = customSchemaHost.config.systemd.services.postgresql-setup.serviceConfig.ExecStart;
 in
   pkgs.runCommand "infernix-workload-fabric-postgres-check" {
     nativeBuildInputs = [postgresql];
@@ -49,7 +49,7 @@ in
     printf '%s\n' \
       'local all postgres trust' \
       'local all all scram-sha-256' > "$PGDATA/pg_hba.conf"
-    pg_ctl -l "$TMPDIR/postgres.log" -o "-c listen_addresses= -k $PGHOST -c log_statement=all" -w start
+    pg_ctl -l "$TMPDIR/postgres.log" -o "-c listen_addresses= -k $PGHOST -c log_statement=all -c shared_preload_libraries=pg_stat_statements" -w start
     trap 'pg_ctl -m immediate -w stop >/dev/null' EXIT
 
     admin() {
@@ -68,6 +68,9 @@ in
         exit 1
       fi
       grep -F "$message" expected-error
+    }
+    primary_verifier() {
+      admin -d postgres -tA -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'infernix_workload_primary'"
     }
     create_objects() {
       admin -d infernix_workload -v tbl="$1" -v seq="$1-seq" <<'SQL'
@@ -89,21 +92,30 @@ in
     }
 
     admin -d postgres <<'SQL'
+    CREATE EXTENSION pg_stat_statements;
     CREATE DATABASE infernix_workload;
     CREATE ROLE "infernix-worker" LOGIN;
     CREATE ROLE infernix_workload_peer NOLOGIN PASSWORD 'keep this password';
     SQL
-    original="p'w\\with\$chars & space"
+    admin -d infernix_workload <<'SQL'
+    ALTER SCHEMA public OWNER TO postgres;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    SQL
+    original="p'w\\with\$chars & space"$'\xc2\xa0\xc2\xad'
     printf '%s\n' "$original" > primary-password
-    ${reconcile} 2>first-setup
+    ${setup} 2>first-setup
     grep -F 'infernix_workload_secondary: password secret not readable' first-setup
     grep -F 'role fleetix-hub absent; its grants are deferred' first-setup
+    first_verifier=$(primary_verifier)
+    [[ "$first_verifier" == 'SCRAM-SHA-256$'* ]]
     test "$(admin -d postgres -tA -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'infernix_workload'")" = infernix-worker
+    test "$(admin -d infernix_workload -tA -c "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")" = postgres
     test "$(admin -d postgres -tA -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('infernix_workload_primary', 'infernix_workload_secondary', 'infernix_workload_peer') AND rolcanlogin")" = 3
     worker infernix_workload_peer 'keep this password' -c 'SELECT current_user;'
 
     create_objects current_ledger
     exercise_grants infernix_workload_primary "$original" current_ledger
+    exercise_grants infernix_workload_primary "p'w\\with\$chars & space " current_ledger
     expect_failure 'permission denied' worker infernix_workload_primary "$original" -c 'DELETE FROM current_ledger;'
     expect_failure 'permission denied' worker infernix_workload_primary "$original" -c 'CREATE TABLE forbidden (id int);'
     expect_failure 'must be owner' worker infernix_workload_primary "$original" -c 'DROP TABLE current_ledger;'
@@ -114,7 +126,15 @@ in
     rotated=$'rotated\n'
     printf '%s\n' "$rotated" > primary-password
     printf '%s\n' 'secondary fixture secret' > secondary-password
-    ${reconcile}
+    ${setup}
+    rotated_verifier=$(primary_verifier)
+    [[ "$rotated_verifier" == 'SCRAM-SHA-256$'* && "$rotated_verifier" != "$first_verifier" ]]
+    test "$(admin -d postgres -tA <<'SQL'
+    SELECT coalesce(bool_and(query LIKE $p$ALTER ROLE "infernix_workload_primary" WITH PASSWORD 'SCRAM-SHA-256$%$p$), false)
+    FROM pg_stat_statements
+    WHERE query LIKE 'ALTER ROLE "infernix_workload_primary"%PASSWORD %';
+    SQL
+    )" = t
     expect_failure 'password authentication failed' worker infernix_workload_primary "$original" -c 'SELECT 1;'
     expect_failure 'password authentication failed' worker infernix_workload_primary rotated -c 'SELECT 1;'
     create_objects future_ledger
@@ -125,13 +145,13 @@ in
     done
 
     printf '\n' > primary-password
-    expect_failure 'infernix_workload_primary: password secret is empty' ${reconcile}
+    expect_failure 'infernix_workload_primary: password secret is empty' ${setup}
     exercise_grants infernix_workload_primary "$rotated" future_ledger
     if grep -Eq 'with.*chars & space|secondary fixture secret|rotated' "$TMPDIR/postgres.log"; then
       echo "PostgreSQL logged a password from the reconciler" >&2
       exit 1
     fi
-    ${reconcileCustom}
+    ${setupCustom}
     test "$(admin -d infernix_workload -tA -c "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'custom-ledger'")" = infernix-worker
     touch "$out"
   ''

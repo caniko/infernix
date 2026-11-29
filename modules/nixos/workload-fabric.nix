@@ -457,12 +457,6 @@ in
         default = [ ];
         description = "Existing PostgreSQL roles to grant ledger access to without managing their login or password.";
       };
-
-      reconcilePackage = mkOption {
-        type = types.package;
-        readOnly = true;
-        description = "Ledger reconciliation executable used by postgresql-setup when enabled.";
-      };
     };
 
     package = mkOption {
@@ -896,7 +890,6 @@ in
       })
       pgCfg.workers;
 
-    services.infernix.workloadFabric.postgres.reconcilePackage = pgReconcileScript;
     services.postgresql = {
       ensureDatabases = [ pgCfg.database ];
       ensureUsers = [{ name = pgCfg.ownerRole; }];

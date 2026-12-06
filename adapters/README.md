@@ -1,36 +1,32 @@
-# Animation worker adapters (G2)
+# Animation worker adapters
 
-Python adapters for the infernix animation worker. Each adapter reads one
-worker envelope v2 on stdin, does one operation, and prints exactly one
-result object on stdout. The contract is frozen in
-[`docs/src/planning/2026-11-13-animation-interfaces.md`](../../../canix/docs/src/planning/2026-11-13-animation-interfaces.md)
-(canix repo): sections 2 (envelope, exit codes), 4 (device gate and GPU guards),
+Each Python adapter reads one infernix worker envelope v2 on stdin, runs one
+operation, and prints exactly one result object on stdout. The frozen contract
+is in `docs/src/planning/2026-11-13-animation-interfaces.md` in Canix:
+sections 2 (envelope, exit codes), 4 (device gate and GPU guards),
 5 (model profile) and 6 (content fingerprint).
 
-No CPU fallback for GPU inference. GPU adapters assert the GPU before loading,
-hold the per-device gate for the job, and return a typed error when the runtime
-does not match the profile.
+GPU adapters check the device before loading and hold its gate for the job.
+A runtime mismatch returns a typed error, never a CPU fallback.
 
 | Directory | Operation | Worker | State |
 | --- | --- | --- | --- |
 | `common/` | — (shared runtime) | both | tested |
 | `assemble/` | `assemble` | CPU | tested |
-| `qwen3-tts/` | `tts` | atlas (ROCm), murph (XPU) | hardware-tested (ROCm) |
+| `qwen3-tts/` | `tts` | atlas (ROCm), Intel XPU worker | hardware-tested (ROCm) |
 | `flux2-klein/` | `image` | atlas (ROCm) | hardware-tested |
-| `sam2/` | `mask` | atlas (ROCm), murph (XPU) | hardware-tested (ROCm) |
+| `sam2/` | `mask` | atlas (ROCm), Intel XPU worker | hardware-tested (ROCm) |
 | `blender-cycles-hip/` | `render_preview` / `render_final` | atlas (HIP), nomad (OPTIX) | hardware-tested (preview fixture) |
 | `triposg/` | `geometry` | nomad (CUDA) | see evidence table |
 | `kimodo/` | `motion` | atlas (ROCm) | hardware-tested (encoder fetched from a hash-verified mirror) |
 | `audio2face/` | `face` | nomad (CUDA) | **blocked, not built** |
 
-[`qwen-image-edit-streaming/`](qwen-image-edit-streaming/README.md) is a
-standalone local image runner, not a worker-envelope v2 adapter. It is not
-registered with the workload fabric.
+[`qwen-image-edit-streaming/`](qwen-image-edit-streaming/README.md) runs locally:
+no worker envelope v2 or workload fabric registration.
 
-`profile.example.json` describes the adapter's model and execution profile.
-For adapters that load weights, the examples carry the pinned checkpoint
-revision and the measured or expected device. A resolved profile must also
-name the provisioned weights:
+`profile.example.json` describes model and execution settings, including
+the pinned revision and measured or expected device for models with weights.
+A resolved profile must name the provisioned weights:
 
 ```json
 "checkpoint": {
@@ -40,29 +36,22 @@ name the provisioned weights:
 }
 ```
 
-Adapters load only that checkpoint, and `checkpoint.py` enforces the pin:
+`checkpoint.py` enforces the pin. Adapters ignore payload `modelPath`, so jobs
+cannot redirect the load:
 
-- a remote `revision` must be a full 40-hex commit sha — a branch (`main`), a
-  tag (`v5.2.3`) or a short sha is `invalid_input` (14);
-- a `localPath` (file or directory) is `invalid_input` unless the profile
-  declares at least one `files` entry and every declared file matches its
-  sha256;
-- a local directory must not contain a weight file
-  (`*.safetensors|*.bin|*.pt|*.pth|*.ckpt|*.gguf`) that `files` does not list;
-  the walk follows symlinked directories (a Hugging Face cache is a
-  `snapshots/<sha>/model.safetensors` → `blobs/<sha>` link farm) and hashes the
-  file each declared path resolves to;
-- every `*.index.json` is found recursively — through a symlinked directory too —
-  and each shard it names resolves against that index's own directory. A shard
-  may be a Hugging Face `blobs/<sha>` link, which must still resolve inside the
-  repository cache holding the snapshot, and the path recorded is the path the
-  index names, so every shard must be a declared file: a nested index cannot
-  name `../../outside.safetensors`, and a link cannot reach another repository;
-- a local file (`checkpoint.localPath` for an adapter that loads one file) needs
-  a matching `files` entry, or it is refused.
-
-A payload `modelPath` is ignored, so a job cannot redirect an adapter to
-unapproved weights.
+- Remote `revision` must be a full 40-hex commit SHA. A branch (`main`), tag
+  (`v5.2.3`), or short SHA is `invalid_input` (14).
+- A `localPath` requires at least one `files` entry and matching sha256 for
+  every entry; otherwise it is `invalid_input`. Single-file
+  `checkpoint.localPath` needs a matching entry.
+- Directories cannot contain undeclared weights
+  (`*.safetensors|*.bin|*.pt|*.pth|*.ckpt|*.gguf`). The walk follows symlinked
+  directories and hashes resolved files (e.g. Hugging Face's
+  `snapshots/<sha>/model.safetensors` → `blobs/<sha>`).
+- The recursive walk also finds every `*.index.json`, including through
+  directory symlinks. Declare shards by the paths the index names, relative
+  to its directory. An index cannot point to `../../outside.safetensors`;
+  a `blobs/<sha>` link must stay inside the snapshot's repository cache.
 
 ## `common/` — the shared runtime (`infernix_adapter`)
 
@@ -91,70 +80,49 @@ Environment knobs (all have production defaults):
 | `INFERNIX_FRAMES_ROOT` | `$INFERNIX_ADAPTER_CACHE_DIR/frames` | persistent Blender frame root (params/profile `framesRoot` wins) |
 | `INFERNIX_STAGING_ROOT` | — | workerd's staging root, which `framesRoot` must not overlap |
 
-`assert_gpu` matches `deviceMatch` against the driver's device name **and** the
-`gcnArchName`. Measured reason: PyTorch on this ROCm 7.2 build reports the RX
-7900 XTX as `AMD Radeon Graphics` (`gcnArchName gfx1100`), so the atlas profiles
-use `gfx1100`. Nomad's 4090 reports its marketing name, so its profiles keep
-`4090`.
+`assert_gpu` checks `deviceMatch` against the driver's name and `gcnArchName`.
+PyTorch on ROCm 7.2 reports atlas's RX 7900 XTX as `AMD Radeon Graphics`
+(`gcnArchName gfx1100`), so atlas matches `gfx1100`. Nomad matches the marketing
+name (`4090`). Adapters load onto the recorded index (`device_index()` /
+`device_string()`); `assert_on_gpu` rejects tensors on another GPU.
 
-The third backend is `xpu` for murph (Intel Arc A770 16 GiB, i915, PCI
-`8086:56a0`). PyTorch's XPU API is the only interface used: `torch.xpu` must be
-present and available, device names come from `torch.xpu.get_device_name()`
-(murph reports `Intel(R) Arc(TM) A770 Graphics`, so `deviceMatch` is `A770`),
-free memory for admission from `torch.xpu.mem_get_info()` only — a build without
-it fails closed as `gpu_unavailable` (11), because the allocator's own reserved
-bytes cannot see a desktop or another job holding the card — and the peak from
-`torch.xpu.max_memory_reserved()`. XPU has no arch alias, so the marketing name
-is the whole identity. CPU fallback is refused exactly like the other backends.
-murph is a shared family desktop; the production admission gate lives outside
-the adapter, and jobs only run when its GPU is free.
+The Intel Arc A770 worker (16 GiB, i915, PCI `8086:56a0`) uses `xpu` exclusively through
+PyTorch's XPU API. `torch.xpu` must be present and available. With no arch
+alias, `torch.xpu.get_device_name()` supplies the entire identity:
+`Intel(R) Arc(TM) A770 Graphics` matches `A770`. Admission requires
+`torch.xpu.mem_get_info()`; without it, exit `gpu_unavailable` (11), since
+allocator reservations cannot see the desktop or other jobs. Peak telemetry
+uses `torch.xpu.max_memory_reserved()`. No CPU fallback; the worker's separate
+admission gate keeps jobs off the shared desktop when its GPU is in use.
 
-XPU telemetry is unprivileged and per process: 1 s samples parse
-`/proc/self/fdinfo/*` entries whose `drm-driver` is `i915`, keyed by
-`(drm-pdev, drm-client-id)` so two descriptors of one client count once and an
-fd number reused by another client starts a fresh baseline. GPU-busy seconds
-are the per-sample maximum over engines of `Δns / capacity` (capacity from
-`drm-engine-capacity-<engine>`, default 1), so concurrent or multi-instance
-engines contribute their wall time rather than the sum of their time; each
-client's counter is tracked by a high-water mark, so a temporarily regressing
-counter is never counted twice. A baseline snapshot at start and a final one in
-`stop()` charge engine time spent between ticks, so a sub-second inference on a
-client that existed at the previous snapshot still reports GPU seconds; clients
-sharing an engine add up before the per-engine maximum. Blind spot: work a
-client does before its first observation (a DRM client created and used within
-one interval) is not counted, because there is no earlier counter to diff. `drm-resident-local0` is the resident device memory.
-Temperature and power stay 0 on this backend (they need root on i915). Level
-Zero's `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY` and the XPU "out of memory" text
-both map to exit 12.
+XPU telemetry samples per-process `/proc/self/fdinfo/*` every 1 s without
+privileges. For `drm-driver` = `i915`, key on `(drm-pdev, drm-client-id)` rather than the
+fd number, so two descriptors of one client count once and an fd number reused
+by another DRM client starts a fresh baseline. Track client
+high-water marks so regressing counters are not counted twice. Sum clients
+per engine, then take the maximum `Δns / capacity` across engines per sample
+(`drm-engine-capacity-<engine>`, default 1) for GPU-busy wall time across
+overlapping or multi-instance engines. Start and `stop()` snapshots catch
+between-tick work, even sub-second inference on an observed client. Work
+before a DRM client's first observation is invisible, including work by a
+short-lived client between ticks. `drm-resident-local0` measures resident
+device memory; temperature and power stay 0 (i915 requires root).
+Level Zero's `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY` and XPU "out of memory" map
+to exit 12.
 
-`device` is the section-5 id `gpu:<host>-<card>`; the gate file drops the
-prefix, so `gpu:atlas-7900xtx` holds `/run/infernix/gpu/atlas-7900xtx.lock` —
-the same inode canix's `lib/gpu-gate.nix` creates for
-`gpuDevice = "atlas-7900xtx"`. Adapters open the existing inode read-only (the
-worker runs under `ProtectSystem=strict`, so `/run` is read-only) and never
-create or unlink it; the tmpfiles rule owns it.
+`device` is the section-5 ID `gpu:<host>-<card>`; drop the prefix for the lock.
+`gpu:atlas-7900xtx` holds `/run/infernix/gpu/atlas-7900xtx.lock`, the inode owned
+by the Canix `lib/gpu-gate.nix` tmpfiles rule for `gpuDevice = "atlas-7900xtx"`.
+Adapters open it read-only, never create or unlink it (`ProtectSystem=strict`
+makes `/run` read-only).
 
-`assert_gpu` records the device index it selected (`device_index()` /
-`device_string()`), every adapter loads onto that index, and `assert_on_gpu`
-rejects a tensor placed on a different GPU.
+`runner.run` reserves fd 1 for workerd's single JSON result. It redirects handler
+and library output (including C `printf`) to stderr during the operation and
+flushes stdio and libc buffers before restoring fd 1.
 
-`runner.run` reserves fd 1 for the result object: handler and library writes,
-including C-level `printf`, are redirected to stderr for the duration of the
-operation, so a chatty model cannot corrupt the one JSON object workerd reads.
-Both stdio buffers and libc's own buffer are flushed before fd 1 is restored, so
-buffered C output lands before the result rather than after it.
-
-The fingerprint covers an adapter-specific runtime identity as well: the
-Blender adapter hashes the parsed `blender --version` string, and the TripoSG
-adapter hashes `HEAD` of the checkout at `$INFERNIX_TRIPOSG_CODE` plus the
-sha256 of its vendored patches after proving the checkout is exactly that
-commit plus those patches. The expected tree is built by git itself (a
-throwaway worktree of the same repository, `git apply` in patch order), so both
-the tracked diff (`git diff --binary HEAD`) and `git status --porcelain` must be
-byte-equal to it; an unpatched checkout is refused like an edited or
-extra-file one. A runtime identity the adapter cannot read, or a checkout that
-is not the pinned source, is `invalid_input` (14) instead of being hashed as
-null.
+The fingerprint includes runtime identity: Blender's parsed `blender --version`
+or TripoSG's verified `HEAD` plus patch sha256 (verification below). Unreadable
+identity or unpinned source is `invalid_input` (14), never hashed as null.
 
 ### Tests
 
@@ -163,33 +131,26 @@ cd adapters/common
 uv run python -m unittest discover -s tests -p '*_test.py'
 ```
 
-113 tests, no GPU and no model. They cover, as the plan requires: a CPU-only
-torch giving exit 13; a helper component placed on the CPU giving exit 13 (and
-again when it drops to the CPU *after* generation); a tensor on the wrong GPU
-index giving exit 13; OOM giving 12 (both `torch.OutOfMemoryError` and a HIP or
-XPU "out of memory" message, and Level Zero's
-`UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`); gate timeout giving 10 while the
-handler never runs; a read-only gate inode; a cancel file giving 15; handler
-prints (Python, fd-level and buffered libc `printf`) staying out of the result;
-fingerprint stability and sensitivity (params, seed, inputs, profile, checkpoint
-revision, runtime including installed package, torch, HIP, CUDA and XPU
-versions, an adapter-specific renderer version or source commit, and a null
-identity refused); full-sha, local-directory and local-file checkpoint
-resolution (branch/tag/short sha rejected, undeclared weights, undeclared files
-and a weight index naming an undeclared shard rejected, a nested index escaping
-the checkpoint root rejected, an absolute or `..`-bearing shard name rejected
-before normalisation (also through a symlinked directory), a Hugging Face
-snapshot whose shards are
-`../../blobs/<sha>` links accepted while a link out of the repository cache and
-a weight index behind a symlinked directory are refused); output-path
-traversal, realpath escapes and
-symlinks (also through `O_NOFOLLOW`); cache corruption/missing file forcing a
-recompute; and a cache hit restoring the stored validation. The XPU branches
-are covered without an Intel card: device selection and mismatch, `mem_get_info`
-and the fail-closed refusal when it is absent, i915 fdinfo parsing keyed by DRM
-client, duplicated-descriptor dedupe, fd reuse by another client, regressing
-counters, engine capacity and overlapping engines, the final snapshot in
-`stop()`, and the allocator peak merge.
+The documented 113-test run needed no GPU or model. Coverage includes:
+
+- Exit 13 for CPU-only torch, a helper on CPU (even after generation), or
+  wrong GPU index; exit 12 for `torch.OutOfMemoryError`, HIP or XPU "out of
+  memory", and `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`; exit 10 on gate timeout
+  without running the handler; exit 15 on cancel file.
+- Read-only gate inode; Python, fd-level and buffered libc `printf` kept out
+  of the result; output traversal, realpath escapes and symlinks (`O_NOFOLLOW`).
+- Stable fingerprints that vary with params, seed, inputs, profile, checkpoint
+  revision and runtime (installed package, torch, HIP, CUDA, XPU, renderer
+  version or source commit); null identity rejected. Cache corruption/missing
+  files force recomputation; hits restore stored validation.
+- Full SHA, local file and directory pins: reject branch/tag/short SHA, undeclared
+  weights/files/shards, checkpoint escapes and absolute or `..` shard names
+  before normalization. Accept Hugging Face `../../blobs/<sha>` links; reject
+  links outside the repository cache and reject invalid weight indexes even
+  behind directory symlinks.
+- XPU without an Intel card: selection/mismatch, `mem_get_info` and fail-closed
+  behavior without it, client-keyed i915 fdinfo, fd dedupe/reuse, regressing
+  counters, capacity/overlap, `stop()` snapshot and allocator peak merge.
 
 Per-adapter suites use the adapter's own environment. The `assemble` tests
 require FFmpeg and fontconfig; the GPU suites use their worker's model libraries:
@@ -199,29 +160,25 @@ cd adapters/<adapter>
 uv run python -m unittest discover -s tests -p '*_test.py'
 ```
 
-`blender-cycles-hip` additionally runs one real-Blender test when `blender` and
-`/dev/kfd` are present: it registers the guard, loads a second `.blend`, and
-proves the `render_init` handler is still registered and still applies.
+With `blender` and `/dev/kfd`, `blender-cycles-hip` tests that `render_init`
+stays registered and applies after loading a second `.blend`.
 
 ## Hardware evidence
 
-Measured on 2026-11-13 on the GPU workers, each run under
-`systemd-run --user -p MemoryMax=24G -p MemorySwapMax=0 --wait --pipe` with the
-stub hub below. "Peak VRAM" is the sampler's `mem_info_vram_used` peak, which
-includes whatever the desktop already holds (~4 GiB on atlas). On murph (XPU)
-the peak is the process's own resident memory (`drm-resident-local0`) merged
-with `torch.xpu.max_memory_reserved()`, so it excludes the desktop.
+GPU runs on 2026-11-13 used the stub hub below and
+`systemd-run --user -p MemoryMax=24G -p MemorySwapMax=0 --wait --pipe`.
+Peak VRAM is `mem_info_vram_used`, including the desktop (~4 GiB on atlas).
+The Intel XPU worker instead merges process `drm-resident-local0` with
+`torch.xpu.max_memory_reserved()`, excluding the desktop.
 
-murph is a shared family desktop: a job may only run while `loginctl
-list-sessions` shows no `can`/`dejana` session on `seat0` except the login
-greeter. The production admission gate lives in the worker; the hardware runs
-below re-checked that condition before starting.
+On the shared Intel XPU worker, `loginctl list-sessions` must show no interactive
+user session on `seat0` except the greeter. The worker enforces this for the
+configured desktop users in production; the harness runs checked before launch.
 
-Before each run the game guard was checked: `gamemoded -s` reported
-`gamemode is inactive` and no Steam game process existed. A headless
-`chessbender-game` auto-play tournament was running on atlas during the runs; it
-is CPU-only and touches no GPU, and VRAM/frames confirm it (FLUX 22.2 GiB peak
-with the desktop's 4 GiB). No run was skipped.
+Before each run, `gamemoded -s` returned `gamemode is inactive` and no Steam
+game process existed; the game guard skipped none. Atlas was running a
+CPU-only headless game auto-play tournament, consistent with
+VRAM/frames (FLUX peaked at 22.2 GiB, including the desktop's 4 GiB).
 
 | Adapter | Host / device | Operation | Wall | Peak VRAM | GPU s | CPU s | Max °C | Max W | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -231,58 +188,48 @@ with the desktop's 4 GiB). No run was skipped.
 | `sam2` | atlas `gfx1100` | 512², 1 point | 11.15 s | 1.59 GiB | 0.42 | 10.31 | 37 | 45 | `hardware-tested` |
 | `blender-cycles-hip` | atlas HIP + VCN | 3 frames 160×120 + HEVC VAAPI | 4.09 s | 1.43 GiB | 0.10 | 0.06 | 39 | 38 | `hardware-tested` (fixture operation) |
 | `triposg` | nomad 4090 Laptop | 1024² image + SAM mask → GLB | 188.32 s | 12.0 GiB | 179.26 | 188.22 | 88 | 81 | `hardware-tested` (hierarchical decoder, fp32) |
-| `qwen3-tts` | murph `A770` | 1 line → 24 kHz wav | — | — | — | — | — | — | not run: admission gate closed |
-| `sam2` | murph `A770` | 512², 1 point | — | — | — | — | — | — | not run: admission gate closed |
+| `qwen3-tts` | Intel Arc `A770` | 1 line → 24 kHz wav | — | — | — | — | — | not run: admission gate closed |
+| `sam2` | Intel Arc `A770` | 512², 1 point | — | — | — | — | — | not run: admission gate closed |
 | `kimodo` | atlas `gfx1100` | 4 s prompt → BVH, 100 steps | 54.70 s | 17.85 GiB | 5.35 | 51.10 | 43 | 219 | `hardware-tested` |
 
-Notes that matter for a profile's `peakVramGib`:
+When setting `peakVramGib`, distinguish device-wide peaks from job usage:
 
-- FLUX.2's steady state after `.to("cuda")` is 14.93 GB; the measured peak of
-  ~22 GiB is the copy transient during the move plus the desktop. Budget 16 GiB
-  for the pipeline and the gap for the move.
-- The first qwen3-tts run on a cold venv took 47.46 s (ROCm kernel build);
-  warm runs are ~30 s.
-- Blender's `peakVramBytes` is the whole-device reading, not the render's
-  delta; a 160×120 8-sample Cycles frame is small. The number is real, the
-  workload is a smoke fixture.
-- TripoSG ran twice: the FLUX mug (3-D extents 1.91 × 1.44 × 1.21 m, 981k
-  vertices, 1.96M faces, 188 s) and a plain red circle used as the SAM fixture
-  (390k vertices, 143 s). The circle reconstructs as a **flat disc**
-  (Z extent 0.045) — a featureless circle carries no depth cue, so that run is
-  recorded as a pipeline smoke test, not as geometry evidence. Peak VRAM is
-  identical in both: 12.0 GiB, inside the plan's ≤13 GiB TripoSG gate.
-  Mesh *quality* is Phase C certification and is not claimed here.
-- Nomad hit 88 °C on the laptop 4090 at 81 W during the 3-minute run. Thermal
-  headroom, not VRAM, is the constraint for long TripoSG jobs on that worker.
-- **murph (XPU) has no hardware evidence yet.** The environment is provisioned
-  (`torch==2.14.1+xpu`, `torchvision==0.29.1+xpu`, `torchaudio==2.11.0+xpu`, both
-  weights downloaded) and both packages import, but every run window found
-  `dejana` `Active=yes` on `seat0` in `loginctl`, so the shared-desktop gate was
-  closed and no job was started. A bare `torch.xpu.is_available()` probe without
-  the driver path reported zero devices; the run command sets
-  `LD_LIBRARY_PATH=/run/opengl-driver/lib`, where NixOS wires `libze_loader` and
-  `libze_intel_gpu`. `can` is not in `render`/`video`, but
-  `/dev/dri/renderD128` is mode 0666, so the render node is accessible. The XPU
-  backend stays `documented` in its profiles until a real run lands here.
-- Kimodo ran end to end on 2026-11-13 with the real LLM2Vec text encoder over
-  the pinned Llama 3 snapshot: "a person walks forward and waves", 4 s, gave
-  120 frames at 30 fps on `somaskel77` (validation `ok`), a 270 KB BVH. The
-  peak is device-wide with ~1.8 GB of desktop, so the job itself needs about
-  16.2 GiB; Atlas's admission limit for foreign VRAM must leave that free.
-  The Llama snapshot came from a mirror (see "Blockers and deviations").
+- FLUX.2 settles at 14.93 GB after `.to("cuda")`; ~22 GiB includes the copy
+  transient and desktop. Budget 16 GiB for the pipeline plus room for the move.
+- qwen3-tts: 47.46 s cold (ROCm kernel build), ~30 s warm.
+- Blender's `peakVramBytes` is device-wide, not the delta for a small 160×120
+  8-sample Cycles smoke fixture.
+- TripoSG: FLUX mug (extents 1.91 × 1.44 × 1.21 m, 981k vertices, 1.96M
+  faces, 188 s); red SAM fixture (390k vertices, 143 s). The featureless
+  circle has no depth cue and produced a **flat disc** (Z extent 0.045):
+  pipeline smoke test, not geometry evidence. Both peaked at 12.0 GiB
+  (within the ≤13 GiB gate). Neither run certifies mesh quality (Phase C).
+- Nomad's laptop 4090 hit 88 °C at 81 W in 3 minutes. Thermal headroom, not
+  VRAM, limits long TripoSG jobs there.
+- **Intel XPU: no hardware evidence.** Both adapters import and weights are
+  downloaded (`torch==2.14.1+xpu`, `torchvision==0.29.1+xpu`,
+  `torchaudio==2.11.0+xpu`), but `loginctl` found an interactive session with
+  `Active=yes` on `seat0` every time. Without the driver path, `torch.xpu.is_available()`
+  found no devices. The run command sets `LD_LIBRARY_PATH=/run/opengl-driver/lib`
+  for NixOS's `libze_loader` and `libze_intel_gpu`. Mode 0666 makes
+  `/dev/dri/renderD128` accessible even though `can` is not in `render`/`video`.
+  Profiles stay `documented` until a real run is recorded here.
+- Kimodo's 2026-11-13 run with LLM2Vec and the pinned Llama 3 mirror snapshot
+  turned "a person walks forward and waves" (4 s) into a 270 KB BVH:
+  120 frames at 30 fps on `somaskel77`, validation `ok`. The desktop used
+  ~1.8 GB, so Atlas's foreign VRAM limit must leave about 16.2 GiB free.
 
 ### Reproduce
 
-All runs use `harness/run_job.py`, which builds a fake envelope, serves the
-declared inputs from a **stub hub** (`python -m http.server`) laid out as
-`<hub>/v1/assets/<assetId>/content`, writes a placeholder token file, and runs
-the adapter under the cgroup ceiling. The adapter itself is unchanged.
+`harness/run_job.py` runs the unmodified adapter under the cgroup ceiling
+with a fake envelope, placeholder token and **stub hub** (`python -m http.server`)
+serving declared inputs at `<hub>/v1/assets/<assetId>/content`.
 
 `$ANIM_ROOT` is the model root (`$ANIM_ROOT/.venvs/<adapter>`, `weights/`,
 `cache/`, `locks/`, `runs/`):
 
 ```sh
-export ANIM_ROOT=/data/nvme0/models/animation     # atlas (see "Model root" below)
+export ANIM_ROOT=/data/nvme0/models/animation     # atlas (see "Model roots" below)
 export ADAPTERS=/path/to/infernix/adapters
 ```
 
@@ -318,8 +265,8 @@ $ANIM_ROOT/.venvs/sam2/bin/python harness/run_job.py \
   --params '{"pointCoords":[[260,270]],"pointLabels":[1],"imageMime":"image/png"}'
 ```
 
-blender-cycles-hip (atlas; the operation script comes from studio-pipeline, the
-fixture here is the adapter's own smoke script):
+blender-cycles-hip (atlas; uses the adapter's smoke script in place of a
+studio-pipeline operation):
 
 ```sh
 INFERNIX_FFMPEG=/nix/store/8280gf6l76z9gqb1hwk3c29ivskspjl2-ffmpeg-9.0.2-bin/bin/ffmpeg \
@@ -332,9 +279,9 @@ $ANIM_ROOT/.venvs/blender-cycles-hip/bin/python harness/run_job.py \
              "frameStart":1,"frameEnd":3,"fps":24,"outputName":"preview.mp4"}'
 ```
 
-triposg (nomad, over ssh; `LD_LIBRARY_PATH=/run/opengl-driver/lib` is how the
-NixOS driver is found by the venv's torch, and the checkout needs the three
-patches in `triposg/patches/`):
+triposg (nomad, over ssh): the venv's torch needs
+`LD_LIBRARY_PATH=/run/opengl-driver/lib` for the NixOS driver; apply all three
+patches in `triposg/patches/`:
 
 ```sh
 export NOMAD_ROOT=/data/models/animation        # nomad model root
@@ -350,23 +297,25 @@ ssh can@lnomad "LD_LIBRARY_PATH=/run/opengl-driver/lib \
              \"numTokens\":2048,\"decoder\":\"hierarchical\"}'"
 ```
 
-murph (Intel XPU, over ssh; the wheel's Level Zero stack finds the NixOS driver
-through `LD_LIBRARY_PATH`). The sam2 example has no `localPath`: resolve it to
-the downloaded `.pt` and add its sha256 to `files` before a run.
+Intel XPU worker (over SSH): set `LD_LIBRARY_PATH` so Level Zero can find the
+NixOS driver. Set `XPU_ROOT` to the provisioned model root and `WORKER_USER` to
+the account that runs the adapter. Before running sam2, set `localPath` to the
+downloaded `.pt` and add its sha256 to `files`.
 
 ```sh
-export XPU_ROOT=/data/scratch/infernix-xpu       # murph model root
+export XPU_ROOT=/path/to/infernix-xpu
+export WORKER_USER=infernix  # replace with the configured worker account
 export XPU_ADAPTERS=$XPU_ROOT/adapters
 export LD_LIBRARY_PATH=/run/opengl-driver/lib
 
-sudo -u can $XPU_ROOT/.venvs/qwen3-tts/bin/python $XPU_ROOT/harness/run_job.py \
+sudo -u "$WORKER_USER" $XPU_ROOT/.venvs/qwen3-tts/bin/python $XPU_ROOT/harness/run_job.py \
   --adapter $XPU_ADAPTERS/qwen3-tts --python $XPU_ROOT/.venvs/qwen3-tts/bin/python \
   --profile $XPU_ADAPTERS/qwen3-tts/profile.xpu.example.json --memory-max 12G \
   --workdir $XPU_ROOT/runs/qwen3-tts-xpu-1 --cache-root $XPU_ROOT/cache \
   --lock-root $XPU_ROOT/locks \
   --params '{"text":"Maybe Bob brought my mug.","speaker":"Vivian","language":"English"}'
 
-sudo -u can $XPU_ROOT/.venvs/sam2/bin/python $XPU_ROOT/harness/run_job.py \
+sudo -u "$WORKER_USER" $XPU_ROOT/.venvs/sam2/bin/python $XPU_ROOT/harness/run_job.py \
   --adapter $XPU_ADAPTERS/sam2 --python $XPU_ROOT/.venvs/sam2/bin/python \
   --profile $XPU_ROOT/runs/sam2-xpu-1/profile.json --memory-max 12G \
   --workdir $XPU_ROOT/runs/sam2-xpu-1 --cache-root $XPU_ROOT/cache \
@@ -374,9 +323,8 @@ sudo -u can $XPU_ROOT/.venvs/sam2/bin/python $XPU_ROOT/harness/run_job.py \
   --params '{"pointCoords":[[260,270]],"pointLabels":[1],"imageMime":"image/png"}'
 ```
 
-kimodo (atlas; the profile's `checkpoint.localPath` and
-`helpers[0].localPath` must point at the provisioned root, and the gated text
-encoder must be pinned and present first):
+kimodo (atlas): provision and pin the gated encoder first; point
+`checkpoint.localPath` and `helpers[0].localPath` at the provisioned paths:
 
 ```sh
 export DEV_ROOT=/data/nvme0/models/animation-dev
@@ -401,10 +349,9 @@ uv pip install --python $ANIM_ROOT/.venvs/<adapter>/bin/python \
 uv pip install --python $ANIM_ROOT/.venvs/<adapter>/bin/python -e $ADAPTERS/common
 ```
 
-`--index-strategy unsafe-best-match` is required: pypi also publishes `torch`,
-and `triton-rocm` 3.8 lives on pypi while the ROCm index carries an old rc.
-`CC` must point at a C compiler for triton's first kernel build; a transient
-`systemd-run` unit does not inherit one:
+Use `--index-strategy unsafe-best-match`: PyPI also publishes `torch` and has
+`triton-rocm` 3.8; the ROCm index has an old rc. Set `CC` explicitly for Triton's
+first kernel build; a transient `systemd-run` unit does not inherit it:
 
 ```sh
 CC=/nix/store/3d1c302vw7kc8a5vknhmn34c0pd7zm6m-gcc-wrapper-15.3.0/bin/gcc
@@ -418,18 +365,17 @@ uv pip install --python $V --index-strategy unsafe-best-match \
   "torch==2.14.1+cu126" "torchvision==0.29.1+cu126" "torchaudio==2.11.0+cu126"
 ```
 
-murph (Intel XPU, python 3.12) does not reuse the adapter's ROCm lock. Each of
-the two XPU adapters has its own frozen project under `<adapter>/xpu/`; the
-default lock keeps resolving ROCm and stays untouched:
+Intel XPU worker (Python 3.12): sync each adapter's frozen `<adapter>/xpu/`
+project; leave the default ROCm lock untouched:
 
 ```sh
-export XPU_ROOT=/data/scratch/infernix-xpu
+export XPU_ROOT=/path/to/infernix-xpu
 UV_PROJECT_ENVIRONMENT=$XPU_ROOT/.venvs/<adapter> \
   uv sync --frozen --project $ADAPTERS/<adapter>/xpu --python 3.12
 ```
 
-The sam2 project has a `git+https` dependency, so `git` must be on `PATH` for
-that sync (on murph: `nix shell nixpkgs#uv nixpkgs#git -c uv sync …`).
+sam2's `git+https` dependency requires `git` on `PATH`
+(on NixOS: `nix shell nixpkgs#uv nixpkgs#git -c uv sync …`).
 
 The XPU lock pins `torch==2.14.1+xpu`, `torchvision==0.29.1+xpu` and
 `torchaudio==2.11.0+xpu` from `https://download.pytorch.org/whl/xpu`. On NixOS
@@ -439,8 +385,8 @@ the wheels still need the system Level Zero loader and Intel GPU driver:
 LD_LIBRARY_PATH=/run/opengl-driver/lib
 ```
 
-Weights (ungated Apache-2.0 / MIT only; nothing here accepts a licence gate
-except Kimodo's gated text encoder, provisioned separately below):
+Ungated Apache-2.0 / MIT weights only. Provision Kimodo's gated text encoder
+separately below:
 
 ```sh
 python -c "from huggingface_hub import snapshot_download as d; d(repo_id='Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice', local_dir='$ANIM_ROOT/weights/qwen3-tts-0.6b-customvoice')"
@@ -449,10 +395,8 @@ python -c "from huggingface_hub import snapshot_download as d; d(repo_id='facebo
 python -c "from huggingface_hub import snapshot_download as d; d(repo_id='VAST-AI/TripoSG', local_dir='$ANIM_ROOT/weights/triposg')"
 ```
 
-Kimodo is the one adapter whose text encoder sits behind a licence gate, so its
-weights are provisioned separately. `kimodo` also builds a C++17 pybind11
-extension (`motion_correction`, foot-skate post-processing; no CUDA) at install
-time, so `cmake`, `make` and a C++17 compiler must be on `PATH`:
+Installing `kimodo` builds `motion_correction` (C++17 pybind11, foot-skate
+post-processing, no CUDA). Put `cmake`, `make` and a C++17 compiler on `PATH`:
 
 ```sh
 uv sync --frozen --project $ADAPTERS/kimodo     # UV_PROJECT_ENVIRONMENT=<venv>
@@ -482,28 +426,22 @@ for repo, revision in [
 PY
 ```
 
-Both downloads are ungated. The Llama 3 base snapshot is gated for the worker
-account, so it is placed by hand: download the ten loader files the profile
-declares from the mirror named in `helpers[0].checkpoints[0].mirror`, check each
-against its declared sha256, and move them into
-`hub/models--meta-llama--Meta-Llama-3-8B-Instruct/snapshots/8afb486c…/` with
-`refs/main` holding the revision and no other file. Canix's provisioning unit
-does exactly this from the profile.
+The LLM2Vec downloads above are ungated. The worker account cannot fetch the
+gated Llama 3 base: fetch the ten declared loader files via
+`helpers[0].checkpoints[0].mirror`, check each sha256, then move them to
+`hub/models--meta-llama--Meta-Llama-3-8B-Instruct/snapshots/8afb486c…/`.
+Write only the pinned revision to `refs/main`. Canix's provisioning unit
+performs the same steps from the profile.
 
-The adapter refuses to load a snapshot that declares no files, misses one of
-its loader files, or carries any file the profile does not declare; it also
-refuses a checkpoint whose `config.yaml` is not declared, because the config
-instantiates classes and picks weight paths. A snapshot whose
-declared files are missing or differ fails closed with exit 14 and names the
-checkpoint rather than loading unverified weights.
+Empty declarations, missing or different files, and undeclared snapshot
+files fail closed with exit 14 naming the checkpoint. Declare `config.yaml`
+too: it instantiates classes and selects weight paths.
 
 ### Per-adapter notes
 
-**assemble.** CPU-only edit assembly (FFmpeg 8 or later, `ffprobe`, and
-`fc-match` with an installed sans-serif font; FFmpeg must include `drawtext`,
-`loudnorm`, `libx264`, AAC, and the MP4 muxer's `empty_hdlr_name` option).
-Run `uv sync --locked` in `adapters/assemble`
-and register the `assemble-cpu` profile on a worker, for example:
+**assemble.** CPU-only. Requires FFmpeg 8+ (`drawtext`, `loudnorm`, `libx264`,
+AAC, MP4 muxer `empty_hdlr_name`), `ffprobe`, and `fc-match` with a sans-serif
+font. Run `uv sync --locked` in `adapters/assemble`, then register `assemble-cpu`:
 
 ```toml
 [[adapters]]
@@ -515,64 +453,53 @@ command = "/path/to/venv/bin/python"
 args = ["/path/to/adapters/assemble/adapter.py"]
 ```
 
-Submit with the `profile:assemble-cpu` requirement, `payload.operation` set to
-`assemble`, and [`profile.example.json`](assemble/profile.example.json) in
-`payload.profile`. In `payload.inputs`, declare the exact edit JSON bytes
-(`role: manifest`, `mime: application/json`), each WAV (`role: wav`), and any
-rendered MP4s (`role: shot`) by asset ID and SHA-256. Turn order lives in the
-manifest, not the envelope input list; swapping turns changes the manifest hash
-and therefore the cache key.
+Submit with `profile:assemble-cpu`, `payload.operation` = `assemble`, and
+[`profile.example.json`](assemble/profile.example.json) in `payload.profile`.
+Declare each `payload.inputs` asset by ID and SHA-256: exact edit JSON bytes
+(`role: manifest`, `mime: application/json`), WAVs (`role: wav`), rendered MP4s
+(`role: shot`). Order turns in the manifest, not the envelope: reordering
+changes its hash and the cache key.
 
-- `turns` is an ordered array of `{wav_sha256, speaker_id, caption, offset_ms}`.
-  Each offset is relative to the previous turn's end; the first is relative
-  to timeline zero. Negative offsets mix the overlapping audio; the later active
-  turn wins the caption and highlight. `cut` optionally sets `start_ms` and/or
-  `end_ms` on the uncut timeline.
+- `turns`: `{wav_sha256, speaker_id, caption, offset_ms}` in order. Offsets
+  start at the previous turn's end (timeline zero for the first). Negative
+  offsets mix overlaps; the later active turn wins caption and highlight.
+  Optional `cut` sets `start_ms` and/or `end_ms` on the uncut timeline.
 - `speakers` maps IDs to `{label, color}`. `visual` is `{kind: "plain", color}`,
-  `{kind: "tiles", tiles: [{speaker_id}, ...]}` (one to four tiles, using the
-  labels and colors from `speakers`), or `{kind: "shots", shots: [{shot_sha256}, ...]}`
-  (up to 16). Shots play in order from timeline zero, ignore source audio,
-  and hold the last frame if shorter than the edit. Both individual and
-  cumulative shot durations must fit `profile.limits.maxInputSeconds`. Colors
-  are `#rrggbb`.
-- `params.badge` is required; `width`, `height`, and `fps` default to
-  1080×1920 at 30 fps. Outputs one fast-start H.264/AAC MP4 with a generated
-  room-tone bed added after dialogue loudness normalization. If the measured
-  values are outside FFmpeg's two-pass range, the adapter uses single-pass
-  normalization. The decoded AAC measurement is returned in
-  `validation.loudness` (`integratedLufs` and
-  `truePeakDbtp`); unmeasurable results, results outside −14 ±1 LUFS, or peaks
-  above −1 dBTP warn. A cut with only room tone stays quiet rather than
-  boosting the noise to the speech target.
+  `{kind: "tiles", tiles: [{speaker_id}, ...]}` (1–4, labels and colors from
+  `speakers`), or `{kind: "shots", shots: [{shot_sha256}, ...]}` (up to 16).
+  Shots play in order from zero, mute source audio, and hold the last frame
+  if shorter than the edit. `profile.limits.maxInputSeconds` caps each shot
+  and their sum. Colors are `#rrggbb`.
+- Require `params.badge`; `width`, `height`, `fps` default to 1080×1920 at
+  30 fps. Output one fast-start H.264/AAC MP4. Normalize dialogue before adding
+  generated room tone; use one pass if measurements fall outside FFmpeg's
+  two-pass range. Report decoded AAC in `validation.loudness` (`integratedLufs`,
+  `truePeakDbtp`); warn if unmeasurable, outside −14 ±1 LUFS, or above −1 dBTP.
+  Room-tone-only cuts stay quiet.
 
-**qwen3-tts.** `attn_implementation="sdpa"` is hard-coded (FlashAttention-2 is
-CUDA-only). `device_map` is the index `assert_gpu` selected (`cuda:<n>` on
-ROCm/CUDA, `xpu:<n>` on murph), bf16, mono 16-bit WAV at the model's sample
-rate. The speech tokenizer (`model.model.
-speech_tokenizer.model`) is asserted on the GPU too. `params`: `text`,
+**qwen3-tts.** Fixed `attn_implementation="sdpa"` (FlashAttention-2 is
+CUDA-only). `device_map` uses the `assert_gpu` index (`cuda:<n>` on ROCm/CUDA,
+`xpu:<n>` on Intel XPU). The adapter runs bf16 inference, checks GPU placement of
+the speech tokenizer (`model.model.
+speech_tokenizer.model`), and emits mono 16-bit WAV at the model rate. `params`: `text`,
 `speaker` (required), `language`, `instruct`, `temperature`, `topK`, `topP`,
-`maxNewTokens`, `outputName`. Sampling is seeded from `payload.seed` by the
-shared runner, so an identical envelope reproduces identical audio (verified:
-two runs, same sha256).
+`maxNewTokens`, `outputName`. The runner seeds sampling with `payload.seed` so
+identical envelopes reproduce identical audio (two identical runs produced
+matching audio sha256).
 
-**flux2-klein.** `Flux2KleinPipeline` from diffusers 0.43, bf16, whole pipeline
-on the GPU. Two hard rules: the checkpoint repo must be exactly
-`black-forest-labs/FLUX.2-klein-4B` (9B and `dev` are FLUX Non-Commercial under
-the same repo family — the adapter refuses them, exit 13), and
-`enable_model_cpu_offload` is never called. Loading is bound to the profile's
-pinned revision (or a local copy whose declared hashes match), and the on-GPU
-assertion runs both after load and after generation, so an offload hook cannot
-hide. `params`: `prompt` (required), `steps` (default 4), `guidanceScale`
-(1.0), `width`/`height` (1024), `outputName`.
+**flux2-klein.** diffusers 0.43 `Flux2KleinPipeline`, bf16, all on GPU.
+Only `black-forest-labs/FLUX.2-klein-4B` is allowed (9B and `dev` are FLUX
+Non-Commercial: exit 13). The adapter loads the profile pin or a hash-matching
+local copy without `enable_model_cpu_offload` and checks GPU placement after
+load and generation to catch offload hooks. `params`: `prompt` (required),
+`steps` (default 4), `guidanceScale` (1.0), `width`/`height` (1024), `outputName`.
 
-**sam2.** SAM 2.1 hiera-small image predictor, `apply_postprocessing=False` so
-no CUDA extension is needed on ROCm or XPU; the autocast device type follows the
-selected backend (`cuda`/`xpu`). The pinned `.pt` file comes from the
-profile's `checkpoint.localPath`; a missing file or hash mismatch fails before
-`build_sam2`, so the predictor never runs random weights. Prompts come from
-`params.pointCoords` / `pointLabels` / `box`; masks come from the prompt, never
-from a background-removal model. Emits `mask.png` (mode `L`) plus `mask.json`
-with the score and the prompt.
+**sam2.** SAM 2.1 hiera-small image predictor. `apply_postprocessing=False`
+avoids the CUDA extension on ROCm and XPU; autocast follows `cuda`/`xpu`.
+Missing or mismatched pinned `.pt` at `checkpoint.localPath` fails before
+`build_sam2`, never falling back to random weights. Mask from
+`params.pointCoords` / `pointLabels` / `box`, not background removal. Outputs
+`mask.png` (mode `L`) and `mask.json` (score and prompt).
 
 **blender-cycles-hip.** Runs a studio-pipeline `blender/operations` script headless:
 
@@ -581,235 +508,178 @@ blender --background --factory-startup --python-exit-code 13 \
   --python-expr <guard> --python <params.blenderScript> --python-expr <verify>
 ```
 
-The guard pins `compute_device_type` to `HIP`/`OPTIX` from the profile backend,
-enables only those devices, sets `scene.cycles.device = "GPU"`, OIDN denoise and
-`denoising_use_gpu` (a missing `denoising_use_gpu` property fails); it prints a
-marker line or raises. The same guard is installed as a `render_init` handler,
-so it re-runs on the scene the operation loaded, right before rendering, and
-refuses a scene that is not Cycles. The verify expression runs after the
-operation and re-asserts engine/device/denoise/device name on the scene that was
-actually rendered. The handler is registered with
-`@bpy.app.handlers.persistent`, so it survives loading another `.blend`; a real
-Blender test opens a second file and re-runs the handler. A blender exit without
-the guard marker is exit 13 (`backend_mismatch`); an OOM message is classified
-before the exit code, so exit 13 with an out-of-memory message is `oom` (12),
-and any other failure is an ordinary error. The
-operation receives its inputs through the environment (`INFERNIX_BLENDER_ARGS`
+The guard sets `compute_device_type` to profile `HIP`/`OPTIX`, enables only
+those devices, and sets `scene.cycles.device = "GPU"`, OIDN denoise and
+`denoising_use_gpu` (required property). It prints a marker or raises.
+The `@bpy.app.handlers.persistent` `render_init` hook survives a new `.blend`
+and reapplies the guard before render, rejecting non-Cycles scenes. Afterward,
+verify rechecks engine/device/denoise/device name on the rendered scene.
+Classify OOM first (`oom`, exit 12, even if Blender exits 13); a missing marker
+is `backend_mismatch` (13), other failures ordinary errors.
+
+The operation receives its inputs through the environment (`INFERNIX_BLENDER_ARGS`
 JSON, `INFERNIX_STAGING_DIR`, `INFERNIX_FRAMES_DIR`, `INFERNIX_FRAME_START`,
 `INFERNIX_FRAME_END`, `INFERNIX_FPS`) and writes `####.png` frames. The adapter
-then encodes the master with `ffmpeg -c:v hevc_vaapi` (atlas, render node from
-`INFERNIX_VAAPI_DEVICE`) or `hevc_nvenc` (nomad), and emits the master plus a
-`frames.json` locator with per-frame sha256. Frames stay under a persistent root
-(`params.framesRoot`, profile `framesRoot`, `INFERNIX_FRAMES_ROOT`, else
-`$INFERNIX_ADAPTER_CACHE_DIR/frames`), content-addressed by the job fingerprint;
-a retained sequence is reused only when every frame still matches the recorded
-sha256. A frames root that is inside, equal to, or an ancestor of the attempt
-staging (or of `INFERNIX_STAGING_ROOT`) is `invalid_input` (14) after `realpath`
-comparison. Only the master and the locator are artifacts.
-A profile with `cpuPolicy: permitted` (in practice `authoring`) skips
-the GPU guard and runs its operation without frames or an encode.
+encodes the master with `ffmpeg -c:v hevc_vaapi` (atlas, `INFERNIX_VAAPI_DEVICE`
+render node) or `hevc_nvenc` (nomad). Only the master and `frames.json` locator
+(per-frame sha256) are artifacts. Frames persist by fingerprint and are reused
+only if every sha256 matches. Root precedence: `params.framesRoot`, profile
+`framesRoot`, `INFERNIX_FRAMES_ROOT`, `$INFERNIX_ADAPTER_CACHE_DIR/frames`.
+Reject roots inside, equal to, or above attempt staging or `INFERNIX_STAGING_ROOT`
+after `realpath` comparison (`invalid_input`, 14). `cpuPolicy: permitted`
+(in practice `authoring`) skips the GPU guard, frames and encode.
 
-**triposg.** `triposg`'s packaging is upstream-only (no `pyproject.toml`), so the
-adapter puts `$INFERNIX_TRIPOSG_CODE` on `sys.path`; the pyproject pins the
-runtime dependencies. Masks arrive as inputs (`role: mask`, produced by sam2) and
-the image is flattened onto white and cropped to the mask box. The adapter
-imports only the `triposg` package and installs an import blocker that refuses
-`briarmbg`/`briaai` at runtime; a test proves no BRIA loader is referenced in
-code.
+**triposg.** Upstream has no `pyproject.toml`. The adapter pins dependencies
+in its own pyproject and adds `$INFERNIX_TRIPOSG_CODE` to `sys.path`. Flatten
+the image onto white and crop to the sam2 mask box (`role: mask`). Import only
+`triposg` from the checkout; block `briarmbg`/`briaai` at runtime. A test checks
+that code references no BRIA loader.
 
-The content fingerprint covers the verified checkout: the adapter resolves
-`$INFERNIX_TRIPOSG_CODE`, requires `git rev-parse HEAD` to equal the profile's
-`code.commit`, then rebuilds what that commit looks like with the vendored
-patches applied — `git worktree add --detach`, `git apply` each patch in order,
-`git diff --binary HEAD` — and requires the checkout's own `git diff --binary
-HEAD` and `git status --porcelain` to match it byte for byte. The fingerprint
-is `<head>+patches:<sha256 of the concatenated patches>`, so an unpatched,
-edited or extra-file checkout can never reuse a cache entry. Three patches in
-`triposg/patches/` make the pinned checkout (fc5c409) runnable:
+Verify `$INFERNIX_TRIPOSG_CODE` before hashing: `git rev-parse HEAD` must equal
+`code.commit`. Build the expected tree in a throwaway worktree of the same
+repo (`git worktree add --detach`, then `git apply` each patch in order).
+Both `git diff --binary HEAD` and `git status --porcelain` must match that
+tree's outputs byte for byte.
+Only the exact checkout can reuse cache with identity
+`<head>+patches:<sha256 of the concatenated patches>`. Three patches in
+`triposg/patches/` make fc5c409 runnable:
 
-1. `diso` import made lazy — only the flash decoder uses `DiffDMC`, and `diso`
-   ships an sdist that needs a CUDA toolkit to build.
-2. and 3. `from diffusers.models.normalization import LayerNorm` in the VAE and
-   the transformer names a symbol **no released diffusers exports**; it becomes
-   `torch.nn.LayerNorm`. This is a semantic choice, not just a shim: the output
-   norms' eps moves from `FP32LayerNorm`'s 1e-6 to 1e-5. It is recorded here so
-   the geometry is read as "TripoSG, patched", not as an upstream-certified
-   build.
+1. Load `diso` lazily: only flash uses `DiffDMC`, and building the sdist
+   requires the CUDA toolkit.
+2. and 3. Replace `from diffusers.models.normalization import LayerNorm` in
+   the VAE and transformer (no diffusers release exports it) with
+   `torch.nn.LayerNorm`. Output norm eps changes from `FP32LayerNorm`'s
+   1e-6 to 1e-5: geometry is from patched TripoSG, not an upstream-certified build.
 
-The mesh decoder is selectable: `params.decoder` is `flash` (upstream default,
-needs `diso`) or `hierarchical`. The hierarchical path is `skimage` marching
-cubes on the CPU — mesh extraction, not model inference — and it needs the
-pipeline dtype to match the sampled coordinates, so that worker profile uses
-`precision: fp32`. The choice is written into `geometry.json` and into the
-result's `validation.findings`, never applied silently. Nomad has no CUDA
-toolkit, so it runs `hierarchical`/`fp32`; the numbers below are from that
-configuration.
+`params.decoder`: `flash` (upstream default, needs `diso`) or `hierarchical`
+(`skimage` marching cubes on CPU for mesh extraction, not inference). The
+hierarchical pipeline dtype must match sampled coordinates (`precision: fp32`).
+Report the choice in `geometry.json` and `validation.findings`. Nomad lacks a
+CUDA toolkit; measurements above use `hierarchical`/`fp32`.
 
-**kimodo.** Text-to-motion on the SOMA skeleton: Kimodo-SOMA-RP-v1.2 runs on
-the reduced `somaskel30` internally and the adapter emits `somaskel77`. It calls
-the low-level API rather than the CLI, with upstream's SOMA defaults:
+**kimodo.** Kimodo-SOMA-RP-v1.2 generates motion on reduced SOMA `somaskel30`
+and exports `somaskel77`. Use the low-level API, not the CLI, with SOMA defaults:
 
 ```python
 model([prompt], [frames], num_denoising_steps=100, multi_prompt=True,
       num_samples=1, post_processing=True, return_numpy=True)
 ```
 
-`post_processing=True` runs the `motion_correction` C++ extension (foot-skate
-cleanup, CPU). `params`: `prompt` (required, at most 1000 characters),
-`durationSeconds` (default 4, a finite number up to `limits.maxOutputSeconds`
-and `limits.maxFrames` at the model's 30 fps), `diffusionSteps` (default 100,
-1–1000), `outputName` (default `motion.bvh`, checked for traversal). The seed is
-`payload.seed` (0–2³²−1), applied by the shared runner before the checkpoint
-loads. Every parameter is validated before a model is built; a bad one is exit
-14.
+`post_processing=True` runs CPU `motion_correction` (foot-skate cleanup).
+The adapter checks `params` before model construction (exit 14 on failure):
 
-The output is one BVH (`application/x-bvh`): the somaskel77 hierarchy, root
-translation plus per-joint ZYX local rotations, `Frame Time: 1/30`, offsets and
-root motion in centimetres (metres × 100, the BONES-SEED convention), and the
-standard T-pose as rest pose (`standard_tpose=True`), which is what Blender's
-BVH importer wants for retargeting. Clips run up to 10 s (300 frames at 30 fps).
+- `prompt`: required, ≤1000 characters.
+- `durationSeconds`: finite, default 4, bounded by `limits.maxOutputSeconds`
+  and `limits.maxFrames` at 30 fps.
+- `diffusionSteps`: 1–1000, default 100. `outputName`: default `motion.bvh`,
+  checked for traversal. The runner applies `payload.seed` (0–2³²−1) before load.
 
-The checkpoint must be a local directory from the profile: `checkpoint.localPath`
-is required and must be named `Kimodo-SOMA-RP-v1.2`, because upstream names a
-model folder `CHECKPOINT_DIR/<display name>`. A remote-only or misnamed
-checkpoint is `invalid_input` rather than a silent unpinned download.
-`pinned_source` verifies every declared sha256, refuses an undeclared weight,
-and requires every shard named by a weights index — including an index in a
-subdirectory, resolved against its own directory, and including a Hugging Face
-`blobs/<sha>` link that stays inside the repository cache — to be declared. A
-shard name must be plain and relative: an absolute entry or one with a `..`
-component is exit 14 before any normalisation, because Transformers joins it
-onto the index's directory and lets the filesystem resolve the rest.
+One BVH (`application/x-bvh`): somaskel77 hierarchy, root translation, per-joint
+ZYX local rotations, `Frame Time: 1/30`, offsets and root motion in centimetres
+(metres × 100, BONES-SEED), and T-pose rest pose (`standard_tpose=True`) for
+Blender retargeting. Maximum 10 s (300 frames at 30 fps).
 
-Every declared file of the checkpoint and of the three encoder snapshots is then
-materialised into one staging tree at
-`$INFERNIX_ADAPTER_CACHE_DIR/kimodo-staging/<sha256 of every pin>/` — an
-independent copy (a reflink where the filesystem has one, a byte copy otherwise,
-never a hardlink, so a write to the source cannot reach the staged bytes) — and
-hashed again against its declaration, so the bytes upstream reads are the bytes
-that were verified and a source that changed after verification is refused. Only
-declared files exist in that tree (no symlink, no extra file), every file is
-read-only including the configs the adapter writes itself, and the tree is
-published by renaming a fully built temporary directory, so a concurrent job
-reuses it instead of reading a partial one. It is reused only while every
-declared file still re-hashes to its manifest entry; a tampered tree is rebuilt.
-The process changes into the staging tree for the whole load, so a relative path
-cannot resolve anywhere else.
+`checkpoint.localPath` must be a local directory named `Kimodo-SOMA-RP-v1.2`
+(upstream uses `CHECKPOINT_DIR/<display name>`). Remote-only or misnamed is
+`invalid_input`, never an unpinned download. `pinned_source` verifies every
+declared sha256, rejects undeclared weights, and requires every indexed shard
+to be declared: paths resolve relative to their index, `blobs/<sha>` links stay
+in the repository cache, and absolute or `..` shard paths exit 14 before
+normalization (Transformers joins the raw path to the index directory).
 
-`config.yaml` must be one of the declared files. It is read once from the staged
-copy, parsed with OmegaConf's own YAML loader (so a value has the type OmegaConf
-would give it and a duplicate key is exit 14, as it would be there), and turned
-into the one config Hydra instantiates: the adapter's own `checkpoint_dir` anchor
-becomes the staging directory, every
-other `${...}` interpolation — including an escaped `\${oc.env:…}` and a
-defaulted `${oc.select:checkpoint_dir,…}` — is refused, every `_target_` must be
-one of the four classes the shipped config names (`kimodo.model.Kimodo`,
+Stage declared files from the checkpoint and three encoder snapshots under
+`$INFERNIX_ADAPTER_CACHE_DIR/kimodo-staging/<sha256 of every pin>/`. Reflink or
+copy bytes, never hardlink; hash again to catch source changes after verification.
+The tree contains only declared files (no symlinks or extras), all read-only,
+including rewritten configs. Publish by renaming a complete temporary tree so
+concurrent jobs never see partial contents. Rehash against the manifest before
+reuse; rebuild on tampering. Load with the staging tree as the working directory.
+
+Read declared `config.yaml` once from staging. OmegaConf's YAML loader preserves
+its types and rejects duplicate keys (exit 14). Hydra instantiates only the
+checked config; upstream does not reread it. Rewrite `checkpoint_dir` to the
+staging root. Reject other `${...}` interpolation, including escaped
+`\${oc.env:…}` and defaulted `${oc.select:checkpoint_dir,…}`. Each `_target_`
+must be one of `kimodo.model.Kimodo`,
 `kimodo.model.twostage_denoiser.TwostageDenoiser`,
-`kimodo.motion_rep.KimodoMotionRep`, `kimodo.skeleton.SOMASkeleton30`), and
-every string leaf is confined to the staging tree: a value that resolves inside
-it is pinned to its published absolute path, and one that resolves outside it,
-is an absolute path, or names nothing the tree holds is exit 14. That is what
-covers `folder`, `stats.folder`, `_args_` and any field added later, without a
-key list. Upstream never re-reads the file, so the bytes that were verified are
-the bytes that are instantiated.
+`kimodo.motion_rep.KimodoMotionRep`, `kimodo.skeleton.SOMASkeleton30`. Confine all
+string leaves (including `folder`, `stats.folder`, `_args_` and new fields):
+pin internal paths to published absolute paths; reject absolute, escaping or
+missing paths with exit 14.
 
-The text encoder is LLM2Vec over the gated Meta-Llama-3-8B-Instruct: the base
-8B weights plus two stacked LoRA adapters (mntp, then mntp-supervised). All
-three snapshots are pinned in `helpers[0].checkpoints` with full 40-hex
-revisions, resolved from the Hugging Face cache in `helpers[0].localPath`, and
-verified file by file: the loader's files (weights, shard index, config.json,
-adapter_config.json, tokenizer files, generation_config) must be declared, and
-every other file in the snapshot must be declared too. `refs/main` must match
-the pin byte for byte, with no newline tolerance and no case folding, and the
-cache may hold only the three declared repositories. Everything loads by path
-from the staged snapshots: the base Llama and both LoRAs are attached from their
-staged directories, so no `from_pretrained` call receives a repo id. The two
-LoRAs stack in LLM2Vec's own training order: the mntp adapter is attached from
-its staged directory and merged into the base, then the supervised adapter is
-attached to those merged weights. A PEFT warning about missing or unexpected
-adapter keys at either attach — or about a second adapter reusing the default
-name — is exit 14, so a checkpoint that silently failed to apply cannot look
-like a loaded one. A staged `adapter_config.json` we write ourselves names the
-staged base, and every path-bearing value of every staged snapshot config
-(`*_file`, `*_path`, `*_dir`, `*name_or_path`, and the `auto_map` entries) is
-confined to the tree the same way — a `tokenizer_file` outside it is exit 14, an
-internal one is pinned to its staged path. Tokenizer vocabulary, merges and
-added tokens are data, not paths, and are never confined: a merge such as `/ /`
-is accepted. `HF_HOME` and `HF_HUB_CACHE` point at empty directories inside the
-staging tree, `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` are set,
-`TEXT_ENCODERS_DIR` and `CHECKPOINT_DIR` are cleared, and `TEXT_ENCODER_DEVICE`
-is pinned to the selected GPU — upstream's `TEXT_ENCODER_DEVICE=cpu` path is
-never taken. Frame bounds are checked against the config's own `fps` before any
-model loads. The fingerprint covers the installed `kimodo` distribution's
-PEP 610 commit, the three encoder pins, the staging key (a change to the
-staged rewrites bumps `STAGING_VERSION`) and the encoder assembly version (a
-change to how the LoRAs are stacked bumps `ENCODER_ASSEMBLY_VERSION`), so
-a cache entry cannot be reused across a source, encoder or assembly change.
+LLM2Vec uses gated Meta-Llama-3-8B-Instruct (8B) and two LoRAs. Pin all three
+snapshots with full 40-hex revisions in `helpers[0].checkpoints`; declare and
+verify every file in each snapshot under the `helpers[0].localPath` Hugging Face
+cache (weights, shard index, config.json, adapter_config.json, tokenizer files,
+and generation_config). At the cache level, allow only those three repos and
+require `refs/main` to match byte for byte (no newline or case folding).
 
-ROCm: Kimodo is pure PyTorch plus that one CPU-only C++ extension, so nothing
-in it is CUDA-only. `torch.backends.cuda` TF32 and `torch.backends.cudnn` flags
-in `kimodo/tools.py` exist on ROCm builds too. Verified on atlas:
-`torch 2.14.1+rocm7.2` / `gfx1100` loads the pinned checkpoint, runs 100
-denoising steps and exports BVH. The denoiser runs in the checkpoint's own fp32
-dtype (the `bf16` in the profile is the text encoder's dtype, as upstream
-defaults it), which is why its allocator peak is only 1.15 GiB; the ~17 GiB the
-README quotes is the 8B text encoder.
+Load everything by staged path; never pass repo IDs to `from_pretrained`.
+Attach and merge mntp into the base before attaching mntp-supervised, in
+training order. PEFT warnings for missing or unexpected keys at either attach
+or reuse of the default adapter name exit 14. Rewrite `adapter_config.json`
+to point to the staged base. Confine `*_file`, `*_path`, `*_dir`,
+`*name_or_path`, and `auto_map` config entries to staging: an external
+`tokenizer_file` is exit 14; internal paths are pinned. Vocabulary, merges
+and added tokens are data, so `/ /` is a valid merge.
 
-**kokoro-rhubarb.** Speech synthesis and lip sync run as separate jobs so audio can be
-approved before generating mouth cues.
-- `tts` runs Kokoro-82M on the GPU with `params.text` and an optional `params.voice`
-  (default `af_bella`).
-  - Voice IDs must match `[a-z]{2}_[a-z0-9]+` and have a hash-pinned
-    `voices/<id>.pt` entry in the local profile's `checkpoint.files`.
-  - The first letter selects American (`a`) or British (`b`) English. Other
-    prefixes and undeclared voices are rejected before loading the model.
-  - Its English G2P (Misaki) tags the text with the spaCy model `en_core_web_sm` 3.8.0 on the CPU.
-  - The tagger is learned CPU inference, so the profile declares it as a helper with `onGpu: false`; the profile schema allows that exception for Kokoro alone.
-  - The wheel is pinned by URL in `pyproject.toml` and by hash in `uv.lock`.
-  - The adapter refuses to run rather than let Misaki or spaCy download anything.
-- `face` runs Rhubarb (`INFERNIX_RHUBARB`) on the approved WAV.
-  - A sha256 mismatch is refused.
-  - It merges the mouth curves `mouth_A`…`mouth_H` and `mouth_X` into the input motion bundle.
-  - Each cue boundary carries two keys, so linear resampling stays a step.
-  - Rhubarb is the profile schema's second named CPU exception.
+Set `HF_HOME` and `HF_HUB_CACHE` to empty staging dirs, set `HF_HUB_OFFLINE=1`
+and `TRANSFORMERS_OFFLINE=1`, clear `TEXT_ENCODERS_DIR` and `CHECKPOINT_DIR`,
+and pin `TEXT_ENCODER_DEVICE` to the selected GPU (never `TEXT_ENCODER_DEVICE=cpu`).
+Check frames against config `fps` before model load. Cache identity includes
+the installed `kimodo` PEP 610 commit, three encoder pins, staging key (bump
+`STAGING_VERSION` for rewrite changes) and encoder assembly version (bump
+`ENCODER_ASSEMBLY_VERSION` for LoRA stacking changes).
 
-**audio2face.** Scaffold only. `README.md` in that directory carries the exact
-SDK build steps (CUDA 12.8–12.9, TensorRT 10.13–<11, python 3.8–3.10 for the
-model scripts) and the retarget blocker. The profile is `blocked`; a dispatch
-fails as exit 13 with the build steps instead of hanging on a missing TensorRT
-engine.
+ROCm: no CUDA-only code; Kimodo uses PyTorch and one CPU C++ extension.
+`torch.backends.cuda` TF32 and `torch.backends.cudnn` flags in `kimodo/tools.py`
+also exist on ROCm. Atlas `torch 2.14.1+rocm7.2` / `gfx1100` loaded the pin,
+ran 100 steps and exported BVH. The denoiser uses checkpoint fp32 (1.15 GiB
+allocator peak); profile `bf16` is the upstream encoder dtype. The README's
+~17 GiB comes from the 8B text encoder.
+
+**kokoro-rhubarb.** Approve speech before submitting lip sync:
+
+- `tts`: GPU Kokoro-82M with `params.text`, optional `params.voice` (default
+  `af_bella`). IDs match `[a-z]{2}_[a-z0-9]+` and require a hash-pinned
+  `voices/<id>.pt` in local `checkpoint.files`. Reject undeclared IDs and
+  prefixes other than American (`a`) or British (`b`) English before load.
+  Misaki English G2P uses CPU spaCy `en_core_web_sm` 3.8.0; the schema allows
+  this learned tagger as an `onGpu: false` helper for Kokoro alone. Pin its
+  wheel by URL in `pyproject.toml` and hash in `uv.lock`. Refuse runtime downloads.
+- `face`: the adapter verifies the approved WAV sha256 (refusing a mismatch),
+  runs Rhubarb (`INFERNIX_RHUBARB`, the second named CPU exception), and merges
+  `mouth_A`…`mouth_H` and `mouth_X` curves into the input motion bundle. Two
+  keys per cue boundary preserve steps under linear resampling.
+
+**audio2face.** Scaffold only. Its `README.md` has SDK build steps (CUDA
+12.8–12.9, TensorRT 10.13–<11, Python 3.8–3.10 for model scripts) and the
+retarget blocker. The `blocked` profile exits 13 with build steps rather
+than waiting on a missing TensorRT engine.
 
 ## Blockers and deviations
 
-- **Kimodo's Llama 3 snapshot comes from a mirror.**
-  `meta-llama/Meta-Llama-3-8B-Instruct` still answers 403 for the account
-  behind `can_hugging_face` (`canik0`) although the licence is accepted. The
-  profile pins Meta's revision `8afb486c` and Meta's hashes, and names
-  `NousResearch/Meta-Llama-3-8B-Instruct@53346005` only as download transport:
-  its four shard sha256 values reproduce the git blob ids of Meta's own LFS
-  pointers (`69e1a87`, `3a8b51f`, `706b3a1`, `280b920`, visible in Meta's tree
-  without access), and its six other loader files are git-blob-identical to
-  Meta's. Swap the mirror out once the account is authorized; the hashes stay.
-- **Model root.** `/data/nvme0/models` and `/data/models` are root-owned on
-  atlas and nomad. A `rops` request to create
-  `/data/nvme0/models/animation` (atlas) and `/data/models/animation` (nomad)
-  is queued. Until it lands, the runs above used
-  `/data/nvme0/can/canix/ProjectState/models/animation` (atlas) and
-  `/home/can/models/animation` (nomad); same filesystem, so the move is a
-  rename. The commands are written against `$ANIM_ROOT`. Kimodo's development
-  root is the same story: `/data/nvme0/models/animation-dev` has its own queued
-  `rops` request, and until it lands the provisioned tree lives at
-  `/data/nvme0/can/canix/ProjectState/models/animation-dev` (same filesystem,
-  rename). The profile's `localPath`s name the final path.
-- **`diso` on nomad** is not built: it ships an sdist that needs a CUDA toolkit
-  and there is none on that worker. TripoSG therefore runs the hierarchical
-  (skimage) decoder; the flash decoder needs `diso` and is exited as
-  `invalid_input` when selected without it. Building `diso` (nix `cuda_nvcc` +
-  gcc, `--no-build-isolation`) is the follow-up that would restore the upstream
-  flash path.
-- **No Python formatter in this repo.** `treefmt` here is harbor-rs's Rust
-  module only (rustfmt), and there is no `treefmt.toml`; nothing formats Python.
-  Files are hand-formatted to 100 columns.
-- **`uv lock` needs `--index-strategy unsafe-best-match`** for the ROCm
-  adapters (the reason is above). The committed `uv.lock` files are the normal
-  path; only a re-lock needs the flag.
+- **Kimodo mirror.** `meta-llama/Meta-Llama-3-8B-Instruct` returned 403 for
+  `can_hugging_face` (`canik0`) despite licence acceptance. Keep Meta's
+  `8afb486c` and hashes; `NousResearch/Meta-Llama-3-8B-Instruct@53346005` is only
+  transport. Four shard sha256s reproduce Meta's LFS pointer blob IDs
+  (`69e1a87`, `3a8b51f`, `706b3a1`, `280b920`, visible without access); the
+  six other loader files have identical Git blobs. Drop the mirror once
+  authorized, not the hashes.
+- **Model roots.** `/data/nvme0/models` (atlas) and `/data/models` (nomad) are
+  root-owned. The hardware runs used temporary writable roots while provisioning
+  requests for `/data/nvme0/models/animation` and `/data/models/animation` were
+  pending. Kimodo likewise uses a temporary development root pending a separate
+  request for `/data/nvme0/models/animation-dev`. Until the final directories
+  are provisioned, set `$ANIM_ROOT` and `$DEV_ROOT` to the temporary roots on
+  their respective workers, and set each run profile's `localPath` entries to
+  match. Keep each temporary root on the same filesystem as its final path so
+  the move is a rename. Example profiles name the final paths.
+- **Nomad `diso`.** The sdist needs a CUDA toolkit, absent on this worker.
+  TripoSG uses hierarchical (skimage); selecting flash without `diso` is
+  `invalid_input`. Build with Nix `cuda_nvcc` + gcc, `--no-build-isolation`,
+  to restore flash.
+- **Python formatting.** `treefmt` is harbor-rs's rustfmt-only module; no
+  `treefmt.toml` or Python formatter. Hand-format to 100 columns.
+- **ROCm locks.** Use committed `uv.lock` files. Only `uv lock` needs
+  `--index-strategy unsafe-best-match` when re-locking.

@@ -1,9 +1,9 @@
 # Workload protocol
 
-The durable contract between the ledger (`infernix-workload`), the worker
-(`infernix-workerd`) and an adapter. Frozen by
-`canix/docs/src/planning/2026-11-13-animation-interfaces.md`; this page
-describes what the code actually does.
+The contract between the ledger (`infernix-workload`), worker
+(`infernix-workerd`), and adapters. The original interface freeze is in
+`canix/docs/src/planning/2026-11-13-animation-interfaces.md`; this page covers
+the current protocol for generation delivery.
 
 ## Ledger states
 
@@ -16,38 +16,31 @@ describes what the code actually does.
 | `not_before` | Retry delay applied by a busy release; `CLAIM` ignores the row until then. |
 | `busy_releases` | Count of busy releases; the ledger fails the job as `resource_busy` past the worker's budget. |
 
-`CANCEL` cancels a `pending` job immediately, flags a `leased` job, and is a
-no-op on a terminal job. A job with a cancel flag is never claimed again; if
-its lease expires, the ledger resolves it to `cancelled` because no adapter is
-left to confirm it.
+`CANCEL` cancels a `pending` job immediately, flags a `leased` job, and leaves
+terminal jobs alone. The ledger never reclaims a flagged job; at lease expiry
+it marks the job `cancelled` without worker confirmation.
 
 `RELEASE_BUSY` returns a leased job to `pending` with `attempts = attempts - 1`
-(the device was busy, the attempt did not run) and a short `not_before` delay.
-After `max_busy_releases` releases the job fails with `resource_busy`.
-`RELEASE_PREEMPTED` is the same retry for a host-admission withdrawal: the
-attempt comes back and the delay applies, but it is not charged to that budget,
-because an idle-host probe that flaps must not fail a healthy job. A cancel
-flag outranks either retry: a busy release, a preempted release or a normal
-failure on a cancelled job resolves it to `cancelled`, because nothing would
-ever claim it again.
+and a short `not_before` delay: the busy attempt didn't run. After
+`max_busy_releases` releases the job fails with `resource_busy`.
+`RELEASE_PREEMPTED` restores the attempt and applies the delay without charging
+the busy budget, so a flapping host probe can't exhaust it. With a cancel flag,
+either release or a normal failure resolves the job to `cancelled`.
 
-`COMPLETE` is refused when `cancel_requested_at` is set: the worker then runs
-`CONFIRM_CANCELLED` instead of uploading, atomically. Like `HEARTBEAT`,
-`COMPLETE` also requires `lease_expires_at > now()`, so an expired lease cannot
-land a result even before another worker claims the job.
+`COMPLETE` atomically rejects a set `cancel_requested_at`; the worker runs
+`CONFIRM_CANCELLED` instead of uploading. Both `COMPLETE` and `HEARTBEAT`
+require `lease_expires_at > now()` even before another worker takes over.
 
-`MARK_DELIVERED` is fenced on the worker that completed the job. The boot id is
-not part of that fence: a restart must finish delivery, and the upload is
-idempotent.
+`MARK_DELIVERED` checks the completing worker, not its boot ID. A restarted
+worker can finish delivery; uploads are idempotent.
 
-Migrations are additive (`ADD COLUMN IF NOT EXISTS`), so an existing ledger
-upgrades in place.
+Additive migrations (`ADD COLUMN IF NOT EXISTS`) upgrade the ledger in place.
 
 ## Shared PostgreSQL client
 
-`infernix-workload` behind the `postgres` feature exposes the async
-`infernix_workload::postgres::WorkloadClient`. `infernix-workerd` and the hub
-pack use the same implementation:
+`infernix-workerd` and the hub pack share the async
+`infernix_workload::postgres::WorkloadClient` from `infernix-workload`'s
+`postgres` feature:
 
 ```rust
 WorkloadClient::connect(config: &str) -> Result<Self, PgError>
@@ -99,14 +92,12 @@ client.undelivered_succeeded(&WorkerId).await -> Vec<JobStatus>
 }
 ```
 
-The worker also exports `INFERNIX_WORKLOAD_STAGING_DIRECTORY`,
-`INFERNIX_WORKLOAD_OUTPUT_DIRECTORY` and `INFERNIX_STAGING_ROOT` (the worker's
-staging root, which an adapter's persistent caches must never overlap). The hub
-token is never in the envelope: adapters read their own token through
-`INFERNIX_HUB_TOKEN_FILE` when they need to fetch inputs.
+The worker exports `INFERNIX_WORKLOAD_STAGING_DIRECTORY`,
+`INFERNIX_WORKLOAD_OUTPUT_DIRECTORY`, and `INFERNIX_STAGING_ROOT`. Persistent
+caches must not overlap the staging root. The envelope never carries a hub token;
+adapters fetch inputs using their own token from `INFERNIX_HUB_TOKEN_FILE`.
 
-An adapter writes outputs only under `outputDirectory` and prints exactly one
-result object on exit 0:
+Write outputs only under `outputDirectory`. On exit 0, print exactly one result:
 
 ```json
 {
@@ -120,23 +111,23 @@ result object on exit 0:
 }
 ```
 
-`path` is relative to `stagingDirectory`. `source` matches
-`[a-z0-9][a-z0-9_.-]{0,62}` and is unique. Each artifact is at most 256 MiB.
-`contentFingerprint` (64 lowercase hex), `cacheHit` (bool), `telemetry` (object)
-and `validation` (`state` one of `ok|warn|fail`, `findings` array) are
-required; extra keys are tolerated. `telemetry` must carry `peakVramBytes`
-(u64), `gpuSeconds` (number ≥ 0), `cpuSeconds` (number ≥ 0), `peakRssBytes`
-(u64), `maxTempC` (number or null), `maxPowerW` (number or null), `device`
-(non-empty string) and `backend` (`rocm`, `cuda`, or `cpu`). The worker rejects
-a result that is missing a field, has the wrong type, whose artifact is missing,
-is a symlink, escapes staging, or mismatches its declared size or sha256, and
-fails the job with `invalid_result:<code>`.
+Each artifact is at most 256 MiB. Its `path` is relative to `stagingDirectory`;
+its `source` is unique and matches `[a-z0-9][a-z0-9_.-]{0,62}`.
+Required fields: `contentFingerprint` (64 lowercase hex), `cacheHit` (bool),
+`validation` (`state` of `ok|warn|fail`, `findings` array), and `telemetry`
+(object). Extra keys are allowed.
 
-`telemetry` is stored verbatim in the job result, so the hub reads resource
-numbers from the ledger manifest and not from worker logs.
-The shared Python runtime counts user and system CPU time during the run for
-the adapter and its reaped subprocesses. Its `peakRssBytes` is the largest
-per-process resident-memory peak, not the combined memory of the process tree.
+Telemetry requires `peakVramBytes` and `peakRssBytes` (u64), `gpuSeconds` and
+`cpuSeconds` (numbers ≥ 0), `maxTempC` and `maxPowerW` (number or null),
+`device` (non-empty string), and `backend` (`rocm`, `cuda`, or `cpu`).
+The worker fails the job with `invalid_result:<code>` for missing or
+wrongly typed fields, or artifacts that are missing, symlinked, outside
+staging, or don't match the declared size or sha256.
+
+The hub reads `telemetry` verbatim from the ledger result, not worker logs.
+The shared Python runtime counts user and system CPU time for the adapter and
+its reaped subprocesses during the run. `peakRssBytes` is the largest
+per-process peak, not the process tree's combined resident memory.
 
 ## Exit codes
 
@@ -153,19 +144,15 @@ per-process resident-memory peak, not the combined memory of the process tree.
 
 ## Cancellation
 
-The worker learns about a cancellation from its lease heartbeat. It writes the
-attempt's `CANCEL` file, sends `SIGTERM` to the adapter's process group, waits
-`worker.cancel_grace_secs` (default 30 s), then sends `SIGKILL`. It polls
-`kill(-pgid, 0)` until ESRCH proves the whole group is gone — a descendant that
-ignores `SIGTERM` is killed and reaped first — and only then runs
-`CONFIRM_CANCELLED`. A member that survives `SIGKILL` (for example a D-state
-process) keeps the lease: the worker renews it with each heartbeat cycle —
-during the `SIGTERM` grace and on every iteration of the `SIGKILL` wait — and
-retries `SIGKILL`; it never confirms a cancellation it cannot prove, and a lease
-shorter than a wait can never expire while the worker still owns the job. A
-fenced completion that is refused because a cancellation was requested runs the
-same termination and ESRCH check before confirming. A job whose confirmation was
-fenced is left to the worker that won the lease.
+On a cancellation heartbeat, the worker writes the attempt's `CANCEL` file,
+sends `SIGTERM` to the process group, waits `worker.cancel_grace_secs`
+(default 30 s), then sends `SIGKILL`. It polls `kill(-pgid, 0)` until ESRCH
+proves the group is gone, including any descendants that ignored `SIGTERM`,
+before `CONFIRM_CANCELLED`. If a process survives `SIGKILL` (e.g. D-state),
+the worker retries the signal. It renews the lease on each heartbeat during the
+grace period and on every kill-wait iteration so a long wait won't expire a
+lease it still owns (even when the lease is shorter than the wait). A completion rejected because of cancellation takes the same termination
+and ESRCH path. If confirmation is fenced out, the new lease owner takes over.
 
 ## Delivery
 
@@ -180,19 +167,16 @@ x-sha256: <hex>
 <raw body>
 ```
 
-`200` and an identical `409` replay both count as accepted. The hub coordinates
-are copied into the stored result as `delivery: {hubUrl, generationRequestId}`,
-which is what the restart pass needs.
+`200` and identical `409` replays count as accepted. The result stores
+`delivery: {hubUrl, generationRequestId}` for recovery. With no declared
+artifacts, accepted completion marks the job delivered immediately.
 
-A workload that declares no artifacts is marked delivered as soon as its
-completion is accepted.
-
-On startup, and then periodically while it runs, the worker lists its own
-`succeeded` and undelivered jobs and finishes their delivery from retained
-staging. The retry starts at `worker.delivery_retry_secs` (default 30 s) and
-backs off exponentially to a 10 minute cap after a failed pass. Missing staging
-fails the job as `staging_lost`. Staging is removed only after delivery (or, for
-a cancelled job, kept for inspection: it will never be delivered).
+On startup and periodically, the worker finishes delivery of its own
+undelivered `succeeded` jobs from retained staging. After a failed pass it
+backs off exponentially from `worker.delivery_retry_secs` (default 30 s)
+to a 10 minute cap. Missing staging fails the job as `staging_lost`.
+The worker removes staging only after delivery; cancelled jobs are never
+delivered and keep staging for inspection.
 
 ## CLI
 
@@ -205,8 +189,8 @@ infernix-workerd --config <file> status <job-id>     # JobStatus JSON
 infernix-workerd --config <file> cancel <job-id>     # {jobId, previousState, state, cancelRequestedAt, deferred}
 ```
 
-`cancel` reports `deferred: true` while a leased job still waits for its worker
-to confirm termination.
+`cancel` reports `deferred: true` while a leased job is waiting for worker
+confirmation.
 
 ## Worker configuration
 
@@ -234,12 +218,11 @@ command = "/run/current-system/sw/bin/animation-adapter"
 artifacts = true               # validate result.artifacts and deliver them
 ```
 
-The worker's claim capabilities are the configured labels plus `gpu:<gpu_device>`
-plus one `profile:<id>` per adapter profile, so a job is claimed only by a
-worker that has an adapter for it. The job's single `profile:<id>` requirement
-selects the adapter (never adapter order); a claimed job with no matching
-adapter fails as `invalid_input`. Two adapters serving the same
-`(workload, queue, profile)` are a configuration error.
+Workers claim with configured labels, `gpu:<gpu_device>`, and one
+`profile:<id>` per adapter profile. The job's single `profile:<id>` selects
+the adapter, not its position in the file. A claimed job without a match
+fails as `invalid_input`; duplicate `(workload, queue, profile)` entries
+are a configuration error.
 
 `services.infernix.workloadFabric` renders this file and runs the worker as
 `infernix-worker` with `MemoryMax`, `CPUQuota`, `TasksMax`, read-write access
@@ -249,38 +232,36 @@ credential, and the device-gate lock (`/run/infernix/gpu/<device>.lock`, group
 
 ## PostgreSQL ledger setup
 
-Enable `services.infernix.workloadFabric.postgres` on the ledger host alongside
-`services.postgresql.enable`. It works with or without a local workload worker.
-During `postgresql-setup.service`, it provisions the `infernix_workload`
-database owned by `infernix-worker` and reconciles grants in `public`. Override
-`database`, `ownerRole`, or `schema` if needed. Set the worker's connection and
-migration search path to match; migrations must create objects as `ownerRole`
-to inherit the default grants.
+On the ledger host, enable `services.infernix.workloadFabric.postgres` and
+`services.postgresql.enable`; no local worker is required.
+`postgresql-setup.service` creates `infernix_workload`, owned by
+`infernix-worker`, and reconciles grants in `public`. If you override
+`database`, `ownerRole`, or `schema`, match the connection and migration search
+path. Migrate as `ownerRole` so new objects inherit default grants.
 
-When adopting an existing ledger, setup updates database ownership and grants
-`USAGE` and `CREATE` on the schema to `ownerRole`. It does not change existing
-table owners. Before running migrations, set `ownerRole` to the existing table
-owner or transfer ownership of the tables to `ownerRole`.
+For existing ledgers, setup updates database ownership and grants `USAGE`
+and `CREATE` on the schema to `ownerRole`, but leaves table ownership alone.
+Before migrating, match `ownerRole` to the table owner or transfer table
+ownership to `ownerRole`.
 
-Each `workers.<name>` entry gets a login role named `infernix_workload_<name>`
-unless `role` overrides it. Set `passwordFile` to a runtime path outside the
-Nix store that `postgres` can read. Setup strips one trailing newline, warns
-and skips an unreadable file, and fails on an empty password. A null path
-leaves the password unchanged. `extraGrantRoles` grants access to existing
-roles (for example, peer-authenticated clients); setup warns and defers missing
-roles without creating them.
+Each `workers.<name>` gets login `infernix_workload_<name>` unless `role`
+overrides it. Set `passwordFile` to a runtime path outside the Nix store
+readable by `postgres`. Setup strips one trailing newline, fails on empty
+passwords, warns and skips unreadable files, and leaves passwords unchanged for
+null paths. `extraGrantRoles` covers existing roles (e.g. peer-authenticated
+clients); setup warns and defers missing roles without creating them.
 
-Setup grants schema usage, table select/insert/update and sequence usage/select
-on existing objects and future objects created by the owner. Removing an entry
-does not revoke grants or drop roles. PostgreSQL authentication, listener and
-firewall rules remain host policy. Rerun `postgresql-setup.service` to apply
-password rotations or deferred grants.
+Grants cover schema usage, table select/insert/update, and sequence usage/select
+on existing objects and on future objects created by `ownerRole`. Removing an
+entry neither
+revokes grants nor drops roles. The host sets PostgreSQL authentication,
+listener, and firewall policy. Rerun `postgresql-setup.service` for password
+rotations or deferred grants.
 
 ## GPU admission
 
-A worker on a shared desktop can refuse GPU work while the machine's owner uses
-it, and hand a running job back when the owner returns. The probe is
-host-specific; the worker only reads its exit status.
+A host-specific probe lets a shared desktop refuse or return GPU work while
+its owner uses it. The worker decides from the exit status alone:
 
 ```toml
 [worker.admission]
@@ -290,32 +271,29 @@ timeout_secs = 10      # a slower probe is a deny (default 10)
 preempt = true         # stop a running adapter when the verdict flips (default false)
 ```
 
-Exit 0 admits. Any other exit code, a signal, a timeout (the probe is killed) or
-a spawn failure denies: the worker fails closed. The logged reason is the first
-non-empty line of the probe's stdout, else its stderr, capped at 300 characters,
-and a verdict is logged only on an admit↔deny transition (and the first one).
+Exit 0 admits. Nonzero exit, signal, timeout (which kills the probe), or spawn
+failure denies. The worker logs the initial verdict and changes only, using
+the first non-empty stdout line or falling back to stderr, capped at 300
+characters.
 
-While the verdict is deny the worker claims nothing: delivery recovery and
-joining finished jobs keep running, and the poll interval still bounds the loop.
-A verdict is cached for `recheck_secs`, so a deny does not re-probe every poll.
-Before requesting admission for new work, the worker checks the ledger for an
-eligible job. Empty queues, another adapter's work, delayed retries, and fenced
-workers do not invoke the probe, so a host may use a probe that wakes its GPU
-only on demand. This readiness check reserves nothing and spends no attempt;
-the fenced claim rechecks eligibility after admission. Expired terminal leases
-are still cleaned up without a GPU measurement.
+The worker caches verdicts for `recheck_secs`. A deny stops claims, not
+delivery recovery or joins of finished jobs; the poll interval still bounds
+the loop. Before probing for new work, the worker checks for eligible jobs.
+Empty queues, another adapter's work, delayed retries, and fenced workers
+skip the probe, so it can wake the GPU on demand. The check reserves nothing
+and spends no attempt. The fenced claim rechecks eligibility after admission.
+The worker cleans up expired terminal leases without probing.
 
-With `preempt = true` a running adapter is stopped when the verdict flips to
-deny: the attempt's `CANCEL` file is written, the process group gets `SIGTERM`,
-and `SIGKILL` follows after `worker.cancel_grace_secs`. The probe runs as its
-own future beside the lease heartbeat, so `heartbeat_interval_secs +
-admission.timeout_secs` must stay below `lease_duration_secs`. Whichever exit
-code the adapter reports, the group must be empty before the job is decided.
-The job then returns to `pending` via `RELEASE_PREEMPTED` without spending an
-attempt and without charging `max_busy_releases`; `busy_retry_delay_secs` still
-delays the retry. The release drops the `CANCEL` file first, because the
-reclaim reuses the same attempt staging directory. An adapter that exits 0
-before the signal lands still completes normally, and a ledger cancellation the
-worker observes first keeps the usual cancellation path.
+With `preempt = true`, a transition to deny during a running attempt writes
+`CANCEL`, sends `SIGTERM` to the group, then `SIGKILL` after
+`worker.cancel_grace_secs`. The probe runs alongside the heartbeat, so
+`heartbeat_interval_secs + admission.timeout_secs` must be below
+`lease_duration_secs`. Whatever exit code the adapter reports, the worker waits
+for the group to empty before deciding the job. It removes `CANCEL` before
+`RELEASE_PREEMPTED` because retries reuse the same attempt directory. The job
+returns to `pending` without spending an attempt or charging `max_busy_releases`;
+`busy_retry_delay_secs` delays the next claim.
+An adapter that exits 0 before the signal lands completes normally; a ledger
+cancellation observed first follows the usual cancellation path.
 
-Without `[worker.admission]` the worker behaves exactly as before.
+Omit `[worker.admission]` to disable host admission.

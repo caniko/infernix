@@ -6,117 +6,101 @@
 
 <!-- simit:badges:end -->
 
-Declarative NixOS and home-manager modules for self-hosted AI/ML inference
-including LLMs, diffusion, and vector DBs.
+`infernix` manages self-hosted AI/ML inference on NixOS: Ollama and llama-swap
+(llama.cpp) for LLMs, ComfyUI for diffusion, and Qdrant and SurrealDB for
+vector storage. The `services.infernix.*` modules
+share a GPU setting for switching between AMD/ROCm, NVIDIA/CUDA, and CPU in
+one line. Home Manager turns local endpoints into Goose defaults/providers and
+[yeeHaw](https://codeberg.org/caniko/yeehaw) steeds.
 
-`infernix` wraps the moving parts of a local model-serving stack — Ollama,
-llama-swap (llama.cpp), ComfyUI, Qdrant, and SurrealDB — behind a single
-`services.infernix.*` namespace with a shared GPU vendor abstraction so
-switching between AMD/ROCm, NVIDIA/CUDA, and CPU is a one-line change. Its
-Home Manager modules can also translate local Infernix-backed endpoints into
-Goose defaults/providers and [yeeHaw](https://codeberg.org/caniko/yeehaw)
-steeds.
+For queued jobs, see [docs/workload-protocol.md](docs/workload-protocol.md)
+and the adapter inventory in [adapters/README.md](adapters/README.md).
 
 ## What it provides
 
 NixOS modules (`nixosModules.default`):
 
-- **`services.infernix.gpu`** — vendor abstraction (`amd` / `nvidia` / `cpu`)
-  consumed by every other module. Handles `HSA_OVERRIDE_GFX_VERSION`, visible
-  device masking, and a `pkgs` passthrough so you bring your own
-  `rocmSupport`/`cudaSupport`-enabled nixpkgs instantiation.
-- **`services.infernix.ollama`** — wraps `services.ollama` with GPU-aware
-  package selection, host/port options, model preloading, and firewall rules.
-- **`services.infernix.llama-swap`** — multi-model orchestrator over
-  `llama-server`. Supports speculative decoding (draft models), automatic
-  download of GGUF files from HuggingFace via a `infernix-download` systemd
-  oneshot, per-model TTL and extra CLI args, flash-attention all-quants, and
-  CPU microarchitecture tuning.
+- **`services.infernix.gpu`** — shared vendor setting (`amd` / `nvidia` / `cpu`),
+  `HSA_OVERRIDE_GFX_VERSION`, device masking, and `pkgs` passthrough for
+  `rocmSupport`/`cudaSupport`.
+- **`services.infernix.ollama`** — GPU-aware `services.ollama` packages,
+  host/port, model preloading, and firewall rules.
+- **`services.infernix.llama-swap`** — switches `llama-server` models. Supports
+  draft models for speculative decoding, automatic Hugging Face GGUF downloads
+  via `infernix-download`, per-model TTL and extra CLI args, flash-attention
+  all-quants, and CPU tuning.
 - **`services.infernix.comfyui`** — ComfyUI diffusion interface with
-  GPU-aware package defaults, visible-device masking, state/model directory
-  management, extra model paths, and per-interface firewall rules.
-  `proxy.listenStreams` puts a socket-activated proxy in front of a loopback
-  ComfyUI; with `proxy.onDemand` the first connection starts ComfyUI and both
-  stop after `proxy.idleExit`, freeing VRAM.
+  GPU-aware defaults, device masking, state/model directories, extra model
+  paths, and per-interface firewall rules. `proxy.listenStreams` fronts
+  loopback ComfyUI with a socket-activated proxy. With `proxy.onDemand`, the
+  first connection starts ComfyUI; both stop after `proxy.idleExit`, freeing
+  VRAM.
 - **`services.infernix.modelFetch.jobs`** — manual-only
-  `model-fetch-<name>` oneshots that download a pinned Hugging Face revision,
-  verify each file's size and sha256, and publish files plus a ready manifest
-  atomically. Re-runs skip once the manifest and files verify.
+  `model-fetch-<name>` oneshots download a pinned Hugging Face revision,
+  verify sizes and sha256, and publish files and a ready manifest atomically.
+  Reruns skip when both verify.
 - **`services.infernix.qdrant`** — vector database with HTTP/gRPC ports,
-  storage and snapshot path options, and firewall handling.
-- **`services.infernix.surrealdb`** — SurrealDB multi-model database with
-  backend selection via `backend = "surrealkv" | "rocksdb" | "memory"` with
-  SurrealKV as the default, optional raw `dbPath` override, structured root
-  auth options, extra CLI flags, and firewall handling.
-- **`services.infernix.fleet`** — declares GPU backend nodes for the
-  generated load balancer and node control service. Set `address` for the
-  backend dial address; `lanIp` remains as a compatibility alias for older
-  configurations.
+  storage and snapshot paths, and firewall rules.
+- **`services.infernix.surrealdb`** — multi-model database with
+  `backend = "surrealkv" | "rocksdb" | "memory"` (default SurrealKV), a raw
+  `dbPath` override, structured root auth, extra CLI flags, and firewall rules.
+- **`services.infernix.fleet`** — GPU backends for the generated load balancer
+  and node control service. Set `address` to dial the backend; `lanIp` is a
+  compatibility alias.
 
 ### Inference packages
 
-infernix uses a single `nixos-unstable` nixpkgs input for all packages,
-including `ollama`, `llama-cpp`, and `llama-swap`. GPU-aware packages are
-re-instantiated with the consumer's own `services.infernix.gpu.pkgs` config so
-they keep `rocmSupport`, `cudaSupport`, `allowUnfree`, and similar settings
-without introducing a second nixpkgs channel.
+All packages, including `ollama`, `llama-cpp`, and `llama-swap`, use one
+`nixos-unstable` input. GPU-aware packages reuse your `services.infernix.gpu.pkgs`
+configuration (`rocmSupport`, `cudaSupport`, `allowUnfree`, and other settings)
+without adding a channel.
 
-Colibri is no longer an automatic flake dependency, and the `colibri-hip` and
-`colibri-cuda` package outputs are retired. Optional Colibri users must supply
-their own pinned engine through `services.infernix.colibri.package`; the existing
-`lib.colibriPackaging.mkColibriGpu` helper and module validation remain available.
-Consumers that only use llama-swap need no Colibri source or toolchain.
+Colibri is no longer a flake dependency, and `colibri-hip` and `colibri-cuda`
+outputs are retired. To use it, pin your own engine in
+`services.infernix.colibri.package`; `lib.colibriPackaging.mkColibriGpu` and
+module validation still work. llama-swap alone needs no Colibri source or toolchain.
 
 Home-manager modules (`homeModules.default`):
 
-- **`services.infernix.modelProviders`** — one provider/model catalog rendered
-  by the opt-in OpenCode and Claude Code modules.
-- **`services.infernix.endpoints`** — the central abstraction. You declare
-  each reachable local model backend once (type, URL, models with context size
-  and optional contention metadata) and every other HM module consumes it.
-- **`services.infernix.ollama` aliases** — auto-generated `ollama-load-<model>`
-  and `ollama-unload-<model>` shell aliases derived from your ollama
-  endpoints.
-- **`services.infernix.goose`** — generates Goose custom provider definitions
-  and default settings from local Infernix-backed endpoints. Exposed as
-  read-only outputs so they can be wired into `programs.goose.*`.
-- **`services.infernix.yeehaw`** — auto-generates yeeHaw "steeds" from
-  local Infernix-backed `endpoints`. Exposed as the read-only option
-  `services.infernix.yeehaw.generatedSteeds` rather than writing directly to
-  `programs.yh.steeds`: because home-manager's `sharedModules` apply to every
-  user, writing to `programs.yh.steeds` under `mkIf` still triggers
-  type-checking for users who don't import yeeHaw's HM module. Wire it in
-  yourself with one line per user — see the snippet below.
+- **`services.infernix.modelProviders`** — shared provider/model catalog for
+  opt-in OpenCode and Claude Code modules.
+- **`services.infernix.endpoints`** — declare each reachable local backend once:
+  type, URL, models with context size, and optional contention metadata.
+- **`services.infernix.ollama` aliases** — generate `ollama-load-<model>` and
+  `ollama-unload-<model>` from Ollama endpoints.
+- **`services.infernix.goose`** — read-only Goose providers and defaults from
+  local endpoints, ready to wire into `programs.goose.*`.
+- **`services.infernix.yeehaw`** — generates read-only
+  `services.infernix.yeehaw.generatedSteeds` from `endpoints`. Wire it into
+  `programs.yh.steeds` per user (see Quick start): `sharedModules` applies to
+  everyone, and even `mkIf` type-checks the option for users without yeeHaw.
 - **`services.infernix.ponytail`** — installs the pinned Ponytail runtime and
-  wires native hooks/plugins plus instruction and skill fallbacks across the
-  union of Ponytail's portability matrix and Infernix's harness registry.
-  Activation is local and idempotent: it never runs an interactive upstream
-  installer, preserves existing JSON and instruction files, and exposes the
-  resolved `registeredHarnesses` and `adapterStatus` read-only outputs. Set
-  `defaultMode` only when Infernix should own Ponytail's persisted default;
-  leaving it null preserves Ponytail's own user configuration.
-- **`services.infernix.harnesses`** — the shared harness registry used by
-  integrations such as MCP. Each entry declares a probe command and optional
-  adapter metadata. The default `mode = "auto"` probes the Home Manager
-  profile plus the activation `PATH`; `force` is for GUI or config-only
-  clients, and `off` suppresses an integration without removing its package.
-  The declarative plan is exposed as
-  `services.infernix.harnessRegistry.plan`. MCP rendering and reconciliation
-  now belong to Fleetix; ownership is recorded under
-  `$XDG_STATE_HOME/fleetix/mcp.json`, and activation reports configured/skipped
-  harnesses. `harnessRegistry.statusFile` is a deprecated compatibility option.
+  wires hooks/plugins plus instruction and skill fallbacks for harnesses in
+  either Ponytail's portability matrix or Infernix's registry. Local,
+  idempotent activation preserves existing JSON and instructions without an
+  interactive installer. `registeredHarnesses` and `adapterStatus` are read-only.
+  Leave `defaultMode` null to preserve the user's default; set it to manage
+  Ponytail's persisted default with Infernix.
+- **`services.infernix.harnesses`** — shared registry for integrations such
+  as MCP, with a probe command and optional adapter metadata per entry. The
+  default `mode = "auto"` checks the Home Manager profile and activation `PATH`.
+  Use `force` for GUI or config-only clients and `off` to skip integration
+  without uninstalling. Read the plan at `services.infernix.harnessRegistry.plan`.
+  Fleetix renders and reconciles MCP, records ownership in
+  `$XDG_STATE_HOME/fleetix/mcp.json`, and reports configured/skipped harnesses
+  at activation. `harnessRegistry.statusFile` is deprecated.
 
-Infernix owns this external plugin's pinned payload, harness adapters, and
-native hook/plugin installation. Skillnet owns canonical authored skills,
-materialised views, and usage storage; canix owns the user/host opt-in. Do not
-copy Ponytail into Skillnet or add per-harness installation policy to canix.
+Infernix owns Ponytail's pin, adapters, and native hook/plugin installation.
+Skillnet owns authored skills, materialised views, and usage storage; canix
+owns user/host opt-in. Don't copy Ponytail into Skillnet or put per-harness
+installation policy in canix.
 
 ### Harness auto-configuration
 
-The default module imports `fleetix.homeModules.mcp`. The old
-`services.infernix.mcp.servers` registry and harness `auto`/`force`/`off` modes
-are compatibility shims. New integrations use `fleetix.mcp` directly; generic
-adapters are available without enabling OpenPencil:
+The default module imports `fleetix.homeModules.mcp`. Use `fleetix.mcp` for
+new integrations; generic adapters don't need OpenPencil.
+`services.infernix.mcp.servers` and harness `auto`/`force`/`off` remain
+compatibility shims. For new integrations:
 
 ```nix
 {
@@ -130,19 +114,17 @@ adapters are available without enabling OpenPencil:
 }
 ```
 
-`services.infernix.mcp.servers.<name>.harnesses = null` (the default) selects
-all registered adapters that are detected at activation. A list restricts the
-candidates, while each candidate still follows its registry mode. Missing
-`auto` probes are a successful no-op; they do not create empty client config
-files. Installing a client after activation requires another Home Manager
-switch. The activation report lists skipped clients. Removing a previously
-configured client prunes its owned entries while preserving unrelated settings.
+`services.infernix.mcp.servers.<name>.harnesses = null` (default) considers all
+registered adapters; a list narrows the candidates. Each follows its registry
+mode. Missing `auto` clients are reported as skipped, not errors, and get no
+empty config. Switch Home Manager again after installing a client. Removing a
+configured client prunes only owned entries.
 
-Fleetix supports native, managed-entry merge (strict JSON/TOML), and export
-delivery. Nix-native consumers use `fleetix.mcp.rendered` or the pure
-`fleetix.lib.mcp.renderServers` API. Declarative destinations must use native or
-export delivery. See Fleetix's `MCP.md` for capabilities, ownership conflicts,
-secret references, migration adoption and cleanup.
+Fleetix offers native, managed-entry merge (strict JSON/TOML), and export
+delivery. Declarative destinations require native or export. Nix consumers use
+`fleetix.mcp.rendered` or the pure `fleetix.lib.mcp.renderServers` API. See
+Fleetix's `MCP.md` for capabilities, ownership conflicts, secret references,
+migration adoption, and cleanup.
 
 Additional opt-in Home Manager modules:
 
@@ -153,12 +135,8 @@ Additional opt-in Home Manager modules:
 - **`homeModules.claude-code`** — installs Claude Code and Claude Code Router,
   starts the loopback gateway, and exposes Codex through `/model codex,default`.
   The Codex provider runs `codex exec` directly; it does not use MCP or ACP.
-- **`homeModules.goose`** — writes `programs.goose.*` from the generated
-  `services.infernix.goose.*` outputs for users that also import a Goose
-  Home Manager module.
-- **`homeModules.yeehaw`** — writes `programs.yh.steeds` from
-  `services.infernix.yeehaw.generatedSteeds` for users that also import the
-  yeeHaw Home Manager module.
+- **`homeModules.goose`** and **`homeModules.yeehaw`** — wire the generated
+  settings when you also import the corresponding upstream Home Manager module.
 
 ## Quick start
 
@@ -256,13 +234,10 @@ Additional opt-in Home Manager modules:
 }
 ```
 
-If you already import Goose's Home Manager module, add
-`infernix.homeModules.goose` to the module list to write
-`programs.goose.*` from `services.infernix.goose.*`.
-
-If you already import yeeHaw's Home Manager module, add
-`infernix.homeModules.yeehaw` to the module list to write
-`programs.yh.steeds` from `services.infernix.yeehaw.generatedSteeds`.
+With the upstream modules imported, `infernix.homeModules.goose` writes
+`programs.goose.*` from `services.infernix.goose.*`, and
+`infernix.homeModules.yeehaw` writes `programs.yh.steeds` from
+`services.infernix.yeehaw.generatedSteeds`.
 
 To enable Ponytail's shared guidance and harness adapters:
 
@@ -276,41 +251,37 @@ services.infernix.ponytail = {
 };
 ```
 
-Native JavaScript adapters use the Nix-provided Node runtime. Hosts that only
-support project-local rules receive their upstream assets in the stable
-runtime directory and are reported as `scope = "project-only"`; Infernix does
-not mutate arbitrary project checkouts.
+Native JavaScript adapters use Nix-provided Node. Clients that only support
+project-local rules get upstream assets in the stable runtime directory and
+report `scope = "project-only"`; Infernix doesn't edit arbitrary project checkouts.
 
 ## GPU configuration
 
-`services.infernix.gpu.pkgs` must be a nixpkgs instantiation with the
-appropriate GPU support flag already set. In practice that means either
-building a dedicated `import nixpkgs { config.rocmSupport = true; ... }` in
-your flake, or pulling `pkgsPrimaryGpu` from
-[canix](https://codeberg.org/caniko/canix). For AMD you will usually also set
-`amd.gfxVersion` (e.g. `"11.0.0"` for gfx1100) and optionally
-`amd.cpuArch` to drop a `-march=znver4`-style flag into the llama.cpp build.
+Pass nixpkgs with the GPU support flag already set to `services.infernix.gpu.pkgs`:
+for example, `import nixpkgs { config.rocmSupport = true; ... }` or
+`pkgsPrimaryGpu` from [canix](https://codeberg.org/caniko/canix). On AMD,
+usually set `amd.gfxVersion` (`"11.0.0"` for gfx1100); optionally set
+`amd.cpuArch` to pass a flag like `-march=znver4` to the llama.cpp build.
 
-The `visibleDevices` option masks devices at the systemd unit level via
-`ROCR_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES`, so you can keep a second GPU
-free for other workloads.
+`visibleDevices` masks devices per systemd unit with `ROCR_VISIBLE_DEVICES` /
+`CUDA_VISIBLE_DEVICES`, so you can keep a second GPU free for other work.
 
 ## Model downloads
 
-`services.infernix.llama-swap` ships a `infernix-download` systemd oneshot
-that runs before `llama-swap.service` and `curl`s every referenced `repo`/
-`file` pair from HuggingFace into `modelsDir` if it's not already there.
-Gated repos work by setting `hfTokenPath` to a file containing a HuggingFace
-access token — typically a sops-nix or agenix secret. Both main models and
-speculative-decoding draft models are downloaded the same way.
+Before `llama-swap.service` starts, the `infernix-download` systemd oneshot uses
+`curl` to fetch missing Hugging Face `repo`/`file` pairs into `modelsDir`, for
+main and draft models alike. For gated repos, set `hfTokenPath` to a Hugging
+Face token file, usually a sops-nix or agenix secret.
 
 ## Status
 
-Early. The module API may still change without deprecation warnings.
+The module API is early and may change without deprecation warnings.
 
 ## CI
 
-GitHub Actions runs the generated package checks on every push and pull request to verify that all module definitions evaluate correctly.
+GitHub Actions runs Simit-generated Nix package and module-check builds on
+qualifying branch pushes and pull requests, and runs the native Nix prebuild on
+`trunk` pushes, `simit/update/**` pushes, and pull requests.
 
 ## License
 

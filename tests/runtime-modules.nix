@@ -218,11 +218,99 @@ in
   assert rhubarbPkg.version == "1.14.0";
   assert rhubarbPkg.meta.mainProgram == "rhubarb";
   assert builtins.isString rhubarbPkg.drvPath;
-  assert builtins.pathExists self.lib.animationPrefetchScript;
+  assert builtins.pathExists self.lib.animationPrefetchScript; let
+    # 4. Stage 0c: batch-only named holds in infernix-nodectl (preserving llama-swap.service)
+    nodeHoldCfg = evalHost {
+      services.infernix.fleet = {
+        localNodeName = "atlas";
+        nodes.atlas = {
+          address = "127.0.0.1";
+          units = ["llama-swap.service"];
+          batchUnits = ["infernix-workerd.service" "comfyui.service"];
+          healthUnits = ["llama-swap.service"];
+        };
+      };
+    };
+    nodeHoldCtl = lib.getExe nodeHoldCfg.services.infernix.node.nodectlPackage;
+    mockSystemctl = pkgs.writeShellScript "mock-systemctl" ''
+      set -euo pipefail
+      state="$MOCK_UNITS_DIR"
+      log="$MOCK_LOG"
+      case "$1" in
+        is-active)
+          unit="$3"
+          [ -e "$state/$unit" ]
+          ;;
+        stop)
+          unit="$2"
+          echo "stop:$unit" >> "$log"
+          rm -f "$state/$unit"
+          ;;
+        start)
+          unit="$2"
+          echo "start:$unit" >> "$log"
+          touch "$state/$unit"
+          ;;
+        *)
+          exit 64
+          ;;
+      esac
+    '';
+  in
     pkgs.runCommand "infernix-runtime-modules-check" {} ''
       test -x ${helperGuardScript}
       test -x ${setup.serviceConfig.ExecStart}
       grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
       grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
+
+      # Stage 0c behavioral tests against the real generated infernix-nodectl:
+      export INFERNIX_NODE_STATE_DIR="$TMPDIR/node-state"
+      export INFERNIX_SYSTEMCTL="${mockSystemctl}"
+      export MOCK_UNITS_DIR="$TMPDIR/units"
+      export MOCK_LOG="$TMPDIR/systemctl.log"
+      mkdir -p "$MOCK_UNITS_DIR"
+      : > "$MOCK_LOG"
+      touch "$MOCK_UNITS_DIR/llama-swap.service" "$MOCK_UNITS_DIR/infernix-workerd.service" "$MOCK_UNITS_DIR/comfyui.service"
+
+      # 1. gamemode_batch_hold_keeps_warm_llama_swap_alive
+      INFERNIX_NODECTL_NOW_EPOCH=1000 ${nodeHoldCtl} hold acquire gamemode
+      test -e "$MOCK_UNITS_DIR/llama-swap.service"
+      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      test ! -e "$MOCK_UNITS_DIR/comfyui.service"
+      test ! -e "$INFERNIX_NODE_STATE_DIR/disabled"
+      ! grep -Fq 'stop:llama-swap.service' "$MOCK_LOG"
+
+      # 2. hold_release_idempotent_across_execstop_and_post
+      INFERNIX_NODECTL_NOW_EPOCH=1010 ${nodeHoldCtl} hold release gamemode
+      INFERNIX_NODECTL_NOW_EPOCH=1011 ${nodeHoldCtl} hold release gamemode
+      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      test -e "$MOCK_UNITS_DIR/comfyui.service"
+      test "$(grep -c '^start:infernix-workerd.service$' "$MOCK_LOG")" = "1"
+
+      # 3. hold_release_preserves_other_owner_and_operator_disable
+      INFERNIX_NODECTL_NOW_EPOCH=1100 ${nodeHoldCtl} hold acquire gamemode
+      INFERNIX_NODECTL_NOW_EPOCH=1101 ${nodeHoldCtl} hold acquire eval-handoff
+      INFERNIX_NODECTL_NOW_EPOCH=1102 ${nodeHoldCtl} hold release gamemode
+      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      # Operator disables node while eval-handoff is still held; releasing eval-handoff must preserve operator disable.
+      INFERNIX_NODECTL_NOW_EPOCH=1103 ${nodeHoldCtl} off
+      test -e "$INFERNIX_NODE_STATE_DIR/disabled"
+      INFERNIX_NODECTL_NOW_EPOCH=1104 ${nodeHoldCtl} hold release eval-handoff
+      test -e "$INFERNIX_NODE_STATE_DIR/disabled"
+      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      test ! -e "$MOCK_UNITS_DIR/llama-swap.service"
+      INFERNIX_NODECTL_NOW_EPOCH=1105 ${nodeHoldCtl} on
+      test -e "$MOCK_UNITS_DIR/llama-swap.service"
+      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+
+      # 4. hold_normal_ttl_expiry
+      INFERNIX_NODECTL_NOW_EPOCH=2000 ${nodeHoldCtl} hold acquire transient --ttl-secs 60
+      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      INFERNIX_NODECTL_NOW_EPOCH=2059 ${nodeHoldCtl} hold status | grep -qx 'transient'
+      ! INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold status
+      INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold reconcile
+      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+      test -e "$MOCK_UNITS_DIR/llama-swap.service"
+
       touch "$out"
     ''

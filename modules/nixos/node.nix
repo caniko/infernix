@@ -6,31 +6,115 @@
 }: let
   inherit (lib) concatStringsSep mkEnableOption mkIf mkOption types;
   cfg = config.services.infernix.node;
-  marker = "/run/infernix-node/disabled";
-  units = concatStringsSep " " cfg.units;
+  defaultStateDir = "/run/infernix-node";
+  units = concatStringsSep " " (map lib.escapeShellArg cfg.units);
+  batchUnits = concatStringsSep " " (map lib.escapeShellArg cfg.batchUnits);
 
   nodectl = pkgs.writeShellApplication {
     name = "infernix-nodectl";
-    runtimeInputs = [pkgs.systemd];
+    runtimeInputs = [pkgs.coreutils pkgs.gnused pkgs.systemd pkgs.util-linux];
     text = ''
       set -euo pipefail
 
-      marker="${marker}"
+      state_dir="''${INFERNIX_NODE_STATE_DIR:-${defaultStateDir}}"
+      marker="$state_dir/disabled"
+      holds_dir="$state_dir/holds"
+      lock_file="$state_dir/holds.lock"
+      systemctl_bin="''${INFERNIX_SYSTEMCTL:-systemctl}"
       units=(${units})
+      batch_units=(${batchUnits})
+
+      now_epoch() {
+        if [ -n "''${INFERNIX_NODECTL_NOW_EPOCH:-}" ]; then
+          printf '%s\n' "$INFERNIX_NODECTL_NOW_EPOCH"
+        else
+          date +%s
+        fi
+      }
+
+      validate_owner() {
+        local owner=$1
+        if [ -z "$owner" ] || [ "''${#owner}" -gt 64 ]; then
+          echo "invalid hold owner: $owner" >&2
+          exit 64
+        fi
+        case "$owner" in
+          *[!A-Za-z0-9._-]* | "." | "..")
+            echo "invalid hold owner: $owner" >&2
+            exit 64
+            ;;
+        esac
+      }
+
+      ensure_lock() {
+        mkdir -p "$state_dir" "$holds_dir"
+        exec 9>"$lock_file"
+        flock --exclusive 9
+      }
+
+      prune_expired_holds() {
+        local now
+        now=$(now_epoch)
+        local f expires
+        for f in "$holds_dir"/*; do
+          [ -e "$f" ] || continue
+          expires=$(sed -n 's/^expires_at=//p' "$f" 2>/dev/null | head -n 1 || true)
+          if [[ "$expires" =~ ^[0-9]+$ ]] && [ "$expires" -gt 0 ] && [ "$now" -ge "$expires" ]; then
+            rm -f "$f"
+          fi
+        done
+      }
+
+      has_active_holds() {
+        local f
+        for f in "$holds_dir"/*; do
+          [ -e "$f" ] && return 0
+        done
+        return 1
+      }
+
+      stop_batch_units() {
+        local unit
+        for unit in "''${batch_units[@]}"; do
+          [ -n "$unit" ] || continue
+          if "$systemctl_bin" is-active --quiet "$unit" 2>/dev/null; then
+            "$systemctl_bin" stop "$unit"
+          fi
+        done
+      }
+
+      start_batch_units_if_allowed() {
+        if [ -e "$marker" ] || has_active_holds; then
+          return 0
+        fi
+        local unit
+        for unit in "''${batch_units[@]}"; do
+          [ -n "$unit" ] || continue
+          if ! "$systemctl_bin" is-active --quiet "$unit" 2>/dev/null; then
+            "$systemctl_bin" start "$unit"
+          fi
+        done
+      }
 
       case "''${1:-}" in
         off)
-          mkdir -p "$(dirname "$marker")"
+          ensure_lock
           touch "$marker"
           for unit in "''${units[@]}"; do
-            systemctl stop "$unit"
+            [ -n "$unit" ] || continue
+            "$systemctl_bin" stop "$unit"
           done
+          stop_batch_units
           ;;
         on)
+          ensure_lock
           rm -f "$marker"
+          prune_expired_holds
           for unit in "''${units[@]}"; do
-            systemctl start "$unit"
+            [ -n "$unit" ] || continue
+            "$systemctl_bin" start "$unit"
           done
+          start_batch_units_if_allowed
           ;;
         status)
           if [ -e "$marker" ]; then
@@ -39,8 +123,73 @@
           fi
           echo "on"
           ;;
+        hold)
+          sub="''${2:-}"
+          case "$sub" in
+            acquire)
+              owner="''${3:-}"
+              validate_owner "$owner"
+              ttl_secs=0
+              shift 3 || true
+              while [ "$#" -gt 0 ]; do
+                case "$1" in
+                  --ttl-secs)
+                    ttl_secs="''${2:-}"
+                    if ! [[ "$ttl_secs" =~ ^[0-9]+$ ]] || [ "$ttl_secs" -le 0 ]; then
+                      echo "invalid --ttl-secs: $ttl_secs" >&2
+                      exit 64
+                    fi
+                    shift 2
+                    ;;
+                  *)
+                    echo "unknown hold acquire option: $1" >&2
+                    exit 64
+                    ;;
+                esac
+              done
+              ensure_lock
+              prune_expired_holds
+              expires_at=0
+              if [ "$ttl_secs" -gt 0 ]; then
+                expires_at=$(( $(now_epoch) + ttl_secs ))
+              fi
+              tmp=$(mktemp "$holds_dir/.tmp.XXXXXX")
+              printf 'owner=%s\nexpires_at=%s\n' "$owner" "$expires_at" > "$tmp"
+              mv -f "$tmp" "$holds_dir/$owner"
+              stop_batch_units
+              ;;
+            release)
+              owner="''${3:-}"
+              validate_owner "$owner"
+              ensure_lock
+              rm -f "$holds_dir/$owner"
+              prune_expired_holds
+              start_batch_units_if_allowed
+              ;;
+            reconcile)
+              ensure_lock
+              prune_expired_holds
+              start_batch_units_if_allowed
+              ;;
+            status)
+              ensure_lock
+              prune_expired_holds
+              found=0
+              for f in "$holds_dir"/*; do
+                [ -e "$f" ] || continue
+                basename "$f"
+                found=1
+              done
+              [ "$found" = 1 ]
+              ;;
+            *)
+              echo "usage: infernix-nodectl hold acquire <owner> [--ttl-secs N] | release <owner> | reconcile | status" >&2
+              exit 64
+              ;;
+          esac
+          ;;
         *)
-          echo "usage: infernix-nodectl off|on|status" >&2
+          echo "usage: infernix-nodectl off|on|status|hold ..." >&2
           exit 64
           ;;
       esac
@@ -53,9 +202,16 @@
     import os
     import subprocess
     import socketserver
+    import time
 
-    marker = "${marker}"
-    healthUnits = ${builtins.toJSON (if cfg.healthUnits == null then cfg.units else cfg.healthUnits)}
+    state_dir = "${defaultStateDir}"
+    marker = os.path.join(state_dir, "disabled")
+    holds_dir = os.path.join(state_dir, "holds")
+    healthUnits = ${builtins.toJSON (
+      if cfg.healthUnits == null
+      then cfg.units
+      else cfg.healthUnits
+    )}
 
     def units_active():
         for unit in healthUnits:
@@ -67,6 +223,27 @@
                 return False
         return True
 
+    def active_batch_holds():
+        if not os.path.isdir(holds_dir):
+            return []
+        now = int(time.time())
+        owners = []
+        for name in sorted(os.listdir(holds_dir)):
+            if name.startswith("."):
+                continue
+            path = os.path.join(holds_dir, name)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    expires = 0
+                    for line in handle:
+                        if line.startswith("expires_at="):
+                            expires = int(line.split("=", 1)[1].strip())
+                    if expires == 0 or now < expires:
+                        owners.append(name)
+            except (OSError, ValueError):
+                continue
+        return owners
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path != "/healthz":
@@ -75,7 +252,11 @@
                 return
             enabled = not os.path.exists(marker)
             active = units_active()
-            body = json.dumps({"enabled": enabled, "units_active": active}).encode()
+            body = json.dumps({
+                "enabled": enabled,
+                "units_active": active,
+                "batch_holds": active_batch_holds(),
+            }).encode()
             self.send_response(200 if enabled and active else 503)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -108,7 +289,14 @@ in {
       type = types.listOf types.str;
       default = [];
       example = ["llama-swap.service" "ollama.service"];
-      description = "Systemd units stopped on `off` and started on `on` (lifecycle control).";
+      description = "Interactive/core systemd units stopped on `off` and started on `on` (never stopped by batch-only holds).";
+    };
+
+    batchUnits = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      example = ["infernix-workerd.service" "comfyui.service"];
+      description = "Batch/background systemd units paused by `infernix-nodectl hold acquire <owner>` and resumed when all named holds clear (unless operator `off` is active).";
     };
 
     healthUnits = mkOption {

@@ -74,7 +74,13 @@
       units = mkOption {
         type = types.listOf types.str;
         default = ["llama-swap.service"];
-        description = "Systemd units controlled by infernix-nodectl on this node (lifecycle).";
+        description = "Interactive/core systemd units controlled by infernix-nodectl off/on on this node (never stopped by batch-only holds).";
+      };
+
+      batchUnits = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = "Batch/background systemd units paused by `infernix-nodectl hold acquire <owner>` on this node.";
       };
 
       healthUnits = mkOption {
@@ -147,16 +153,18 @@ in {
 
   config = mkMerge [
     {
-      assertions = [
-        {
-          assertion = cfg.localNodeName == null || builtins.hasAttr cfg.localNodeName cfg.nodes;
-          message = "services.infernix.fleet.localNodeName must refer to a key in services.infernix.fleet.nodes.";
-        }
-      ]
-      ++ lib.mapAttrsToList (name: node: {
-        assertion = nodeAddress name node != null;
-        message = "services.infernix.fleet.nodes.${name} must set address or legacy lanIp.";
-      }) cfg.nodes;
+      assertions =
+        [
+          {
+            assertion = cfg.localNodeName == null || builtins.hasAttr cfg.localNodeName cfg.nodes;
+            message = "services.infernix.fleet.localNodeName must refer to a key in services.infernix.fleet.nodes.";
+          }
+        ]
+        ++ lib.mapAttrsToList (name: node: {
+          assertion = nodeAddress name node != null;
+          message = "services.infernix.fleet.nodes.${name} must set address or legacy lanIp.";
+        })
+        cfg.nodes;
     }
 
     (mkIf cfg.loadBalancer.enable {
@@ -172,8 +180,9 @@ in {
         enable = true;
         host = nodeAddress cfg.localNodeName localNode;
         port = localNode.nodePort;
-        units = localNode.units;
-        healthUnits = localNode.healthUnits;
+        inherit (localNode) units;
+        inherit (localNode) batchUnits;
+        inherit (localNode) healthUnits;
       };
     })
   ];

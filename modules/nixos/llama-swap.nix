@@ -24,10 +24,12 @@
   gpuGate = import ../../lib/gpu-gate.nix {inherit lib pkgs;};
   # A host that imports llama-swap without the workload-fabric module has no
   # gate; the default keeps the rendered command byte-identical.
-  gpuGateCfg = lib.attrByPath ["services" "infernix" "gpuGate"] {
-    enable = false;
-    device = "";
-  } config;
+  gpuGateCfg =
+    lib.attrByPath ["services" "infernix" "gpuGate"] {
+      enable = false;
+      device = "";
+    }
+    config;
 
   # NB: gpuCfg, llama-cpp, llama-server, mkModelCmd, and downloadFiles all
   # depend on services.infernix.gpu.* (which is null when nothing's enabled)
@@ -271,6 +273,40 @@ in {
       description = "Whether to open firewall ports for llama-swap.";
     };
 
+    observeProxy = {
+      enable = mkEnableOption "passive Stage 1a ingress and streaming token-timestamp proxy in front of llama-swap";
+
+      upstreamPort = mkOption {
+        type = types.port;
+        default = 18013;
+        description = "Internal loopback port where llama-swap listens when observeProxy is enabled.";
+      };
+
+      logDir = mkOption {
+        type = types.str;
+        default = "/var/log/infernix-llama-swap-observe";
+        description = "Directory for daily rotating proxy-ingress-YYYY-MM-DD.ndjson traces.";
+      };
+
+      statusPath = mkOption {
+        type = types.str;
+        default = "/run/infernix-llama-swap-observe/status.json";
+        description = "Atomic liveness heartbeat JSON path updated every 1s.";
+      };
+
+      coldLoadThresholdMs = mkOption {
+        type = types.ints.positive;
+        default = 1500;
+        description = "Header-wait threshold (ms) classifying a request as a queued cold model load.";
+      };
+
+      group = mkOption {
+        type = types.str;
+        default = "users";
+        description = "Group allowed read-only access to daily proxy-ingress NDJSON traces.";
+      };
+    };
+
     exclusiveUnits = mkOption {
       type = types.listOf types.str;
       default = [];
@@ -304,7 +340,7 @@ in {
       then bleedingPkgs.llama-cpp-vulkan
       else
         gpuLib.overrideLlamaCpp {
-          vendor = gpuCfg.vendor;
+          inherit (gpuCfg) vendor;
           pkgs = bleedingPkgs;
           hardwareOptimization = cfg.llamaCpp.hardwareOptimization;
           extraCmakeFlags = cfg.llamaCpp.extraCmakeFlags;
@@ -347,12 +383,18 @@ in {
     services.llama-swap = {
       enable = true;
       package = bleedingPkgs.llama-swap;
-      listenAddress = cfg.host;
-      port = cfg.port;
+      listenAddress =
+        if cfg.observeProxy.enable
+        then "127.0.0.1"
+        else cfg.host;
+      port =
+        if cfg.observeProxy.enable
+        then cfg.observeProxy.upstreamPort
+        else cfg.port;
 
       settings = {
-        logLevel = cfg.logLevel;
-        healthCheckTimeout = cfg.healthCheckTimeout;
+        inherit (cfg) logLevel;
+        inherit (cfg) healthCheckTimeout;
 
         models =
           lib.mapAttrs (name: model: {
@@ -369,13 +411,13 @@ in {
     # GPU-specific systemd overrides
     systemd.services.llama-swap.serviceConfig =
       (gpuLib.systemdGpuOverrides {
-        vendor = gpuCfg.vendor;
+        inherit (gpuCfg) vendor;
         inherit (gpuCfg) visibleDevices;
-        amd = gpuCfg.amd;
+        inherit (gpuCfg) amd;
       })
       // {
         ReadOnlyPaths = [cfg.modelsDir];
-        ExecCondition = (import ../../lib/exclusive-units.nix { inherit lib; }).mkExclusiveCondition pkgs cfg.exclusiveUnits;
+        ExecCondition = (import ../../lib/exclusive-units.nix {inherit lib;}).mkExclusiveCondition pkgs cfg.exclusiveUnits;
       };
 
     # Model download service
@@ -429,6 +471,36 @@ in {
         ''}
         ${concatStringsSep "\n" (map hfDownload downloadFiles)}
       '';
+    };
+
+    # Passive Stage 1a ingress + streaming token-timestamp proxy in front of llama-swap.
+    systemd.services.llama-swap-observe-proxy = mkIf cfg.observeProxy.enable {
+      description = "Stage 1a passive ingress and streaming token-timestamp proxy for llama-swap";
+      after = ["network-online.target" "llama-swap.service"];
+      wants = ["llama-swap.service"];
+      wantedBy = ["multi-user.target"];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${pkgs.python3}/bin/python3 ${../../lib/llama-swap-observe-proxy.py} --listen-host ${cfg.host} --listen-port ${toString cfg.port} --upstream-host 127.0.0.1 --upstream-port ${toString cfg.observeProxy.upstreamPort} --log-dir ${cfg.observeProxy.logDir} --status-path ${cfg.observeProxy.statusPath} --cold-load-threshold-ms ${toString cfg.observeProxy.coldLoadThresholdMs}";
+        Restart = "always";
+        RestartSec = 2;
+        User = "root";
+        Group = cfg.observeProxy.group;
+        UMask = "0027";
+        LogsDirectory = "infernix-llama-swap-observe";
+        LogsDirectoryMode = "0750";
+        RuntimeDirectory = "infernix-llama-swap-observe";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        MemoryMax = "128M";
+        MemorySwapMax = 0;
+        NoNewPrivileges = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        PrivateTmp = true;
+      };
     };
 
     networking.firewall.allowedTCPPorts = mkIf cfg.openFirewall [cfg.port];

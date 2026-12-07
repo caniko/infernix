@@ -258,59 +258,186 @@ in
     '';
   in
     pkgs.runCommand "infernix-runtime-modules-check" {} ''
-      test -x ${helperGuardScript}
-      test -x ${setup.serviceConfig.ExecStart}
-      grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
-      grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
+            test -x ${helperGuardScript}
+            test -x ${setup.serviceConfig.ExecStart}
+            grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
+            grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
 
-      # Stage 0c behavioral tests against the real generated infernix-nodectl:
-      export INFERNIX_NODE_STATE_DIR="$TMPDIR/node-state"
-      export INFERNIX_SYSTEMCTL="${mockSystemctl}"
-      export MOCK_UNITS_DIR="$TMPDIR/units"
-      export MOCK_LOG="$TMPDIR/systemctl.log"
-      mkdir -p "$MOCK_UNITS_DIR"
-      : > "$MOCK_LOG"
-      touch "$MOCK_UNITS_DIR/llama-swap.service" "$MOCK_UNITS_DIR/infernix-workerd.service" "$MOCK_UNITS_DIR/comfyui.service"
+            # Stage 0c behavioral tests against the real generated infernix-nodectl:
+            export INFERNIX_NODE_STATE_DIR="$TMPDIR/node-state"
+            export INFERNIX_SYSTEMCTL="${mockSystemctl}"
+            export MOCK_UNITS_DIR="$TMPDIR/units"
+            export MOCK_LOG="$TMPDIR/systemctl.log"
+            mkdir -p "$MOCK_UNITS_DIR"
+            : > "$MOCK_LOG"
+            touch "$MOCK_UNITS_DIR/llama-swap.service" "$MOCK_UNITS_DIR/infernix-workerd.service" "$MOCK_UNITS_DIR/comfyui.service"
 
-      # 1. gamemode_batch_hold_keeps_warm_llama_swap_alive
-      INFERNIX_NODECTL_NOW_EPOCH=1000 ${nodeHoldCtl} hold acquire gamemode
-      test -e "$MOCK_UNITS_DIR/llama-swap.service"
-      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      test ! -e "$MOCK_UNITS_DIR/comfyui.service"
-      test ! -e "$INFERNIX_NODE_STATE_DIR/disabled"
-      ! grep -Fq 'stop:llama-swap.service' "$MOCK_LOG"
+            # 1. gamemode_batch_hold_keeps_warm_llama_swap_alive
+            INFERNIX_NODECTL_NOW_EPOCH=1000 ${nodeHoldCtl} hold acquire gamemode
+            test -e "$MOCK_UNITS_DIR/llama-swap.service"
+            test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            test ! -e "$MOCK_UNITS_DIR/comfyui.service"
+            test ! -e "$INFERNIX_NODE_STATE_DIR/disabled"
+            ! grep -Fq 'stop:llama-swap.service' "$MOCK_LOG"
 
-      # 2. hold_release_idempotent_across_execstop_and_post
-      INFERNIX_NODECTL_NOW_EPOCH=1010 ${nodeHoldCtl} hold release gamemode
-      INFERNIX_NODECTL_NOW_EPOCH=1011 ${nodeHoldCtl} hold release gamemode
-      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      test -e "$MOCK_UNITS_DIR/comfyui.service"
-      test "$(grep -c '^start:infernix-workerd.service$' "$MOCK_LOG")" = "1"
+            # 2. hold_release_idempotent_across_execstop_and_post
+            INFERNIX_NODECTL_NOW_EPOCH=1010 ${nodeHoldCtl} hold release gamemode
+            INFERNIX_NODECTL_NOW_EPOCH=1011 ${nodeHoldCtl} hold release gamemode
+            test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            test -e "$MOCK_UNITS_DIR/comfyui.service"
+            test "$(grep -c '^start:infernix-workerd.service$' "$MOCK_LOG")" = "1"
 
-      # 3. hold_release_preserves_other_owner_and_operator_disable
-      INFERNIX_NODECTL_NOW_EPOCH=1100 ${nodeHoldCtl} hold acquire gamemode
-      INFERNIX_NODECTL_NOW_EPOCH=1101 ${nodeHoldCtl} hold acquire eval-handoff
-      INFERNIX_NODECTL_NOW_EPOCH=1102 ${nodeHoldCtl} hold release gamemode
-      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      # Operator disables node while eval-handoff is still held; releasing eval-handoff must preserve operator disable.
-      INFERNIX_NODECTL_NOW_EPOCH=1103 ${nodeHoldCtl} off
-      test -e "$INFERNIX_NODE_STATE_DIR/disabled"
-      INFERNIX_NODECTL_NOW_EPOCH=1104 ${nodeHoldCtl} hold release eval-handoff
-      test -e "$INFERNIX_NODE_STATE_DIR/disabled"
-      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      test ! -e "$MOCK_UNITS_DIR/llama-swap.service"
-      INFERNIX_NODECTL_NOW_EPOCH=1105 ${nodeHoldCtl} on
-      test -e "$MOCK_UNITS_DIR/llama-swap.service"
-      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            # 3. hold_release_preserves_other_owner_and_operator_disable
+            INFERNIX_NODECTL_NOW_EPOCH=1100 ${nodeHoldCtl} hold acquire gamemode
+            INFERNIX_NODECTL_NOW_EPOCH=1101 ${nodeHoldCtl} hold acquire eval-handoff
+            INFERNIX_NODECTL_NOW_EPOCH=1102 ${nodeHoldCtl} hold release gamemode
+            test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            # Operator disables node while eval-handoff is still held; releasing eval-handoff must preserve operator disable.
+            INFERNIX_NODECTL_NOW_EPOCH=1103 ${nodeHoldCtl} off
+            test -e "$INFERNIX_NODE_STATE_DIR/disabled"
+            INFERNIX_NODECTL_NOW_EPOCH=1104 ${nodeHoldCtl} hold release eval-handoff
+            test -e "$INFERNIX_NODE_STATE_DIR/disabled"
+            test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            test ! -e "$MOCK_UNITS_DIR/llama-swap.service"
+            INFERNIX_NODECTL_NOW_EPOCH=1105 ${nodeHoldCtl} on
+            test -e "$MOCK_UNITS_DIR/llama-swap.service"
+            test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
 
-      # 4. hold_normal_ttl_expiry
-      INFERNIX_NODECTL_NOW_EPOCH=2000 ${nodeHoldCtl} hold acquire transient --ttl-secs 60
-      test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      INFERNIX_NODECTL_NOW_EPOCH=2059 ${nodeHoldCtl} hold status | grep -qx 'transient'
-      ! INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold status
-      INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold reconcile
-      test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
-      test -e "$MOCK_UNITS_DIR/llama-swap.service"
+            # 4. hold_normal_ttl_expiry
+            INFERNIX_NODECTL_NOW_EPOCH=2000 ${nodeHoldCtl} hold acquire transient --ttl-secs 60
+            test ! -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            INFERNIX_NODECTL_NOW_EPOCH=2059 ${nodeHoldCtl} hold status | grep -qx 'transient'
+            ! INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold status
+            INFERNIX_NODECTL_NOW_EPOCH=2060 ${nodeHoldCtl} hold reconcile
+            test -e "$MOCK_UNITS_DIR/infernix-workerd.service"
+            test -e "$MOCK_UNITS_DIR/llama-swap.service"
 
-      touch "$out"
+            # 5. Stage 1a passive llama-swap observe proxy (queued cold SSE, short direct :8013, LB route, /health bypass)
+            ${pkgs.python3}/bin/python3 - ${../lib/llama-swap-observe-proxy.py} "$TMPDIR/proxy-test" <<'PY'
+      import glob, http.client, http.server, json, os, socket, subprocess, sys, threading, time
+
+      proxy_script, workdir = sys.argv[1], sys.argv[2]
+      log_dir = os.path.join(workdir, "logs")
+      status_path = os.path.join(workdir, "status.json")
+
+      def free_port():
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              return s.getsockname()[1]
+
+      upstream_port = free_port()
+      proxy_port = free_port()
+
+      class MockLlamaSwap(http.server.BaseHTTPRequestHandler):
+          def do_GET(self):
+              self.send_response(200)
+              self.send_header("Content-Length", "2")
+              self.end_headers()
+              self.wfile.write(b"ok")
+
+          def do_POST(self):
+              length = int(self.headers.get("Content-Length", "0"))
+              body = self.rfile.read(length) if length else b""
+              payload = json.loads(body or b"{}")
+              if payload.get("cold_sse"):
+                  time.sleep(0.18)
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/event-stream")
+                  self.end_headers()
+                  for idx in range(3):
+                      self.wfile.write(f'data: {{"token":{idx}}}\n\n'.encode())
+                      self.wfile.flush()
+                      if idx < 2:
+                          time.sleep(0.03)
+                  self.wfile.write(b"data: [DONE]\n\n")
+                  self.wfile.flush()
+              else:
+                  resp = b'{"ok":true}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(resp)))
+                  self.end_headers()
+                  self.wfile.write(resp)
+
+          def log_message(self, format, *args):
+              return
+
+      upstream = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), MockLlamaSwap)
+      t = threading.Thread(target=upstream.serve_forever, daemon=True)
+      t.start()
+
+      proc = subprocess.Popen([
+          sys.executable, proxy_script,
+          "--listen-host", "127.0.0.1",
+          "--listen-port", str(proxy_port),
+          "--upstream-host", "127.0.0.1",
+          "--upstream-port", str(upstream_port),
+          "--log-dir", log_dir,
+          "--status-path", status_path,
+          "--cold-load-threshold-ms", "100",
+      ])
+
+      try:
+          for _ in range(50):
+              try:
+                  conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2)
+                  conn.request("GET", "/health")
+                  resp = conn.getresponse()
+                  assert resp.status == 200 and resp.read() == b"ok"
+                  conn.close()
+                  break
+              except OSError:
+                  time.sleep(0.05)
+          else:
+              raise AssertionError("observe proxy never came up")
+
+          # (a) Queued cold-load streaming SSE request
+          conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+          conn.request("POST", "/v1/chat/completions", body=json.dumps({"cold_sse": True}), headers={"Content-Type": "application/json"})
+          resp = conn.getresponse()
+          body = resp.read()
+          assert resp.status == 200 and b"[DONE]" in body
+          conn.close()
+
+          # (b) Short direct request
+          conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+          conn.request("POST", "/v1/completions", body=json.dumps({"cold_sse": False}), headers={"Content-Type": "application/json"})
+          resp = conn.getresponse()
+          assert resp.status == 200 and resp.read() == b'{"ok":true}'
+          conn.close()
+
+          # (c) LB-routed request
+          conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+          conn.request("POST", "/v1/chat/completions", body=json.dumps({"cold_sse": False}), headers={"Content-Type": "application/json", "X-Infernix-Route": "lb"})
+          resp = conn.getresponse()
+          assert resp.status == 200 and resp.read() == b'{"ok":true}'
+          conn.close()
+
+          files = sorted(glob.glob(os.path.join(log_dir, "proxy-ingress-*.ndjson")))
+          assert len(files) == 1, f"expected 1 ndjson file, got {files}"
+          records = [json.loads(line) for line in open(files[0], encoding="utf-8") if line.strip()]
+          assert len(records) == 3, f"expected 3 inference records (/health excluded), got {len(records)}"
+
+          cold, direct, lb = records
+          assert cold["queued_cold_load"] is True, cold
+          assert cold["token_chunks"] == 3, cold
+          assert cold["ttft_ms"] is not None and cold["ttft_ms"] >= 100, cold
+          assert cold["max_inter_token_gap_ms"] is not None and cold["max_inter_token_gap_ms"] >= 20, cold
+          assert cold["route"] == f"direct:{proxy_port}", cold
+
+          assert direct["queued_cold_load"] is False, direct
+          assert direct["route"] == f"direct:{proxy_port}", direct
+          assert direct["ingress_ms"] < direct["terminated_ms"], direct
+
+          assert lb["route"] == "lb", lb
+
+          status = json.load(open(status_path, encoding="utf-8"))
+          assert status["total_observed"] == 3 and status["in_flight"] == 0 and status["boottime_ns"] > 0, status
+      finally:
+          proc.terminate()
+          proc.wait(timeout=5)
+          upstream.shutdown()
+      PY
+
+            touch "$out"
     ''

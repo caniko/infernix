@@ -267,6 +267,38 @@ in {
       description = "Model definitions for llama-swap.";
     };
 
+    groups = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          swap = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Allow only one model in this group to run at a time.";
+          };
+
+          exclusive = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Unload other non-persistent groups when loading a member of this group.";
+          };
+
+          persistent = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Prevent other groups from unloading members of this group.";
+          };
+
+          members = mkOption {
+            type = types.listOf types.str;
+            default = [];
+            description = "Model names belonging to this llama-swap group.";
+          };
+        };
+      });
+      default = {};
+      description = "Optional llama-swap model groups for VRAM exclusivity and swapping.";
+    };
+
     openFirewall = mkOption {
       type = types.bool;
       default = true;
@@ -304,6 +336,59 @@ in {
         type = types.str;
         default = "users";
         description = "Group allowed read-only access to daily proxy-ingress NDJSON traces.";
+      };
+
+      modelGates = mkOption {
+        type = types.attrsOf (types.submodule {
+          options = {
+            canonicalModel = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Canonical llama-swap model ID (defaults to attribute name) used to check /running.";
+            };
+
+            aliases = mkOption {
+              type = types.listOf types.str;
+              default = [];
+              description = "Additional model alias strings subject to this gate.";
+            };
+
+            holdPaths = mkOption {
+              type = types.listOf types.str;
+              default = [];
+              example = ["/run/infernix-node/holds/gamemode"];
+              description = "File paths whose presence denies dispatch with HTTP 503 (X-Should-Retry: false).";
+            };
+
+            gpuLockPath = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              example = "/run/infernix/gpu/atlas-7900xtx.lock";
+              description = "Shared GPU gate lock probed non-blocking; an exclusive holder triggers immediate HTTP 503.";
+            };
+
+            drmPciAddress = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              example = "0000:03:00.0";
+              description = "PCI slot address of the DRM GPU inspected for live free VRAM.";
+            };
+
+            minFreeVramMiB = mkOption {
+              type = types.nullOr types.ints.positive;
+              default = null;
+              description = "Minimum effective free VRAM (MiB) required to cold-load this model.";
+            };
+
+            evictableProcessNames = mkOption {
+              type = types.listOf types.str;
+              default = ["llama-server"];
+              description = "Process names whose DRM VRAM residency is treated as evictable when checking cold-load headroom.";
+            };
+          };
+        });
+        default = {};
+        description = "Optional per-model pre-dispatch availability gates returning fast HTTP 503 + X-Should-Retry: false so clients can fail over immediately.";
       };
     };
 
@@ -378,6 +463,26 @@ in {
     expectedFiles = map (f: f.file) downloadFiles;
     expectedFilesManifest =
       pkgs.writeText "infernix-expected-model-files" "${concatStringsSep "\n" expectedFiles}\n";
+
+    observeProxyGatesFile =
+      if cfg.observeProxy.modelGates == {}
+      then null
+      else
+        pkgs.writeText "infernix-observe-proxy-gates.json" (builtins.toJSON {
+          models = lib.mapAttrs (name: gate: {
+            canonical_model =
+              if gate.canonicalModel != null
+              then gate.canonicalModel
+              else name;
+            inherit (gate) aliases;
+            hold_paths = gate.holdPaths;
+            gpu_lock_path = gate.gpuLockPath;
+            drm_pci_address = gate.drmPciAddress;
+            min_free_vram_mib = gate.minFreeVramMiB;
+            evictable_process_names = gate.evictableProcessNames;
+          })
+          cfg.observeProxy.modelGates;
+        });
   in {
     systemd.tmpfiles.rules = [(modelLock.anchor cfg.lockPath)];
     services.llama-swap = {
@@ -392,20 +497,28 @@ in {
         then cfg.observeProxy.upstreamPort
         else cfg.port;
 
-      settings = {
-        inherit (cfg) logLevel;
-        inherit (cfg) healthCheckTimeout;
+      settings =
+        {
+          inherit (cfg) logLevel;
+          inherit (cfg) healthCheckTimeout;
 
-        models =
-          lib.mapAttrs (name: model: {
-            cmd = gpuGate.wrap {
-              inherit (gpuGateCfg) enable device;
-              command = mkModelCmd name model;
-            };
-            inherit (model) ttl aliases;
-          })
-          cfg.models;
-      };
+          models =
+            lib.mapAttrs (name: model: {
+              cmd = gpuGate.wrap {
+                inherit (gpuGateCfg) enable device;
+                command = mkModelCmd name model;
+              };
+              inherit (model) ttl aliases;
+            })
+            cfg.models;
+        }
+        // lib.optionalAttrs (cfg.groups != {}) {
+          groups =
+            lib.mapAttrs (_name: group: {
+              inherit (group) swap exclusive persistent members;
+            })
+            cfg.groups;
+        };
     };
 
     # GPU-specific systemd overrides
@@ -481,7 +594,7 @@ in {
       wantedBy = ["multi-user.target"];
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${pkgs.python3}/bin/python3 ${../../lib/llama-swap-observe-proxy.py} --listen-host ${cfg.host} --listen-port ${toString cfg.port} --upstream-host 127.0.0.1 --upstream-port ${toString cfg.observeProxy.upstreamPort} --log-dir ${cfg.observeProxy.logDir} --status-path ${cfg.observeProxy.statusPath} --cold-load-threshold-ms ${toString cfg.observeProxy.coldLoadThresholdMs}";
+        ExecStart = "${pkgs.python3}/bin/python3 ${../../lib/llama-swap-observe-proxy.py} --listen-host ${cfg.host} --listen-port ${toString cfg.port} --upstream-host 127.0.0.1 --upstream-port ${toString cfg.observeProxy.upstreamPort} --log-dir ${cfg.observeProxy.logDir} --status-path ${cfg.observeProxy.statusPath} --cold-load-threshold-ms ${toString cfg.observeProxy.coldLoadThresholdMs}${optionalString (observeProxyGatesFile != null) " --gates-config ${observeProxyGatesFile}"}";
         Restart = "always";
         RestartSec = 2;
         User = "root";

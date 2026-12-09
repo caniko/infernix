@@ -439,5 +439,156 @@ in
           upstream.shutdown()
       PY
 
+            # 6. Per-model pre-dispatch GPU availability gates (hold file, exclusive flock, VRAM, /running bypass)
+            ${pkgs.python3}/bin/python3 - ${../lib/llama-swap-observe-proxy.py} "$TMPDIR/proxy-gates-test" <<'PY'
+      import fcntl, http.client, http.server, json, os, socket, subprocess, sys, threading, time
+
+      proxy_script, workdir = sys.argv[1], sys.argv[2]
+      os.makedirs(workdir, exist_ok=True)
+      log_dir = os.path.join(workdir, "logs")
+      status_path = os.path.join(workdir, "status.json")
+      hold_file = os.path.join(workdir, "gamemode")
+      lock_file = os.path.join(workdir, "gpu.lock")
+      drm_dir = os.path.join(workdir, "drm-device")
+      os.makedirs(drm_dir, exist_ok=True)
+      open(lock_file, "wb").close()
+
+      def write_vram(total_mib, used_mib):
+          with open(os.path.join(drm_dir, "mem_info_vram_total"), "w", encoding="utf-8") as f:
+              f.write(str(total_mib * 1024 * 1024))
+          with open(os.path.join(drm_dir, "mem_info_vram_used"), "w", encoding="utf-8") as f:
+              f.write(str(used_mib * 1024 * 1024))
+
+      write_vram(24576, 1500)
+
+      gates_path = os.path.join(workdir, "gates.json")
+      with open(gates_path, "w", encoding="utf-8") as f:
+          json.dump({
+              "models": {
+                  "qwen4-atlas": {
+                      "canonical_model": "qwen4-atlas",
+                      "aliases": ["qwen4-xtx"],
+                      "hold_paths": [hold_file],
+                      "gpu_lock_path": lock_file,
+                      "drm_sysfs_dir": drm_dir,
+                      "min_free_vram_mib": 21500,
+                      "evictable_process_names": [],
+                  }
+              }
+          }, f)
+
+      running_models = []
+
+      def free_port():
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              return s.getsockname()[1]
+
+      upstream_port = free_port()
+      proxy_port = free_port()
+
+      class MockLlamaSwap(http.server.BaseHTTPRequestHandler):
+          def do_GET(self):
+              if self.path == "/running":
+                  body = json.dumps({"running": running_models}).encode()
+              else:
+                  body = b"ok"
+              self.send_response(200)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(body)))
+              self.end_headers()
+              self.wfile.write(body)
+
+          def do_POST(self):
+              length = int(self.headers.get("Content-Length", "0"))
+              body = self.rfile.read(length) if length else b"{}"
+              resp = body
+              self.send_response(200)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(resp)))
+              self.end_headers()
+              self.wfile.write(resp)
+
+          def log_message(self, format, *args):
+              return
+
+      upstream = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), MockLlamaSwap)
+      threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+      proc = subprocess.Popen([
+          sys.executable, proxy_script,
+          "--listen-host", "127.0.0.1",
+          "--listen-port", str(proxy_port),
+          "--upstream-host", "127.0.0.1",
+          "--upstream-port", str(upstream_port),
+          "--log-dir", log_dir,
+          "--status-path", status_path,
+          "--gates-config", gates_path,
+      ])
+
+      def post_chat(model):
+          conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+          conn.request("POST", "/v1/chat/completions", body=json.dumps({"model": model, "messages": []}), headers={"Content-Type": "application/json"})
+          resp = conn.getresponse()
+          data = resp.read()
+          hdrs = {k.lower(): v for k, v in resp.getheaders()}
+          conn.close()
+          return resp.status, hdrs, json.loads(data)
+
+      try:
+          for _ in range(50):
+              try:
+                  conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2)
+                  conn.request("GET", "/health")
+                  if conn.getresponse().status == 200:
+                      conn.close()
+                      break
+                  conn.close()
+              except OSError:
+                  time.sleep(0.05)
+
+          # (a) Clean GPU -> admitted
+          st, _, body = post_chat("qwen4-atlas")
+          assert st == 200 and body["model"] == "qwen4-atlas", (st, body)
+
+          # (b) Gamemode hold active -> fast 503 + X-Should-Retry: false
+          open(hold_file, "wb").close()
+          st, hdrs, body = post_chat("qwen4-xtx")
+          assert st == 503 and hdrs.get("x-should-retry") == "false" and body["error"]["code"] == "gpu_unavailable", (st, hdrs, body)
+          # Non-gated model bypasses gate
+          st, _, body = post_chat("bge-reranker")
+          assert st == 200 and body["model"] == "bge-reranker", (st, body)
+          os.unlink(hold_file)
+
+          # (c) Exclusive GPU lock held -> 503
+          fd = os.open(lock_file, os.O_RDWR)
+          fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          try:
+              st, hdrs, body = post_chat("qwen4-atlas")
+              assert st == 503 and hdrs.get("x-should-retry") == "false" and "gpu lock" in body["error"]["message"], (st, hdrs, body)
+          finally:
+              fcntl.flock(fd, fcntl.LOCK_UN)
+              os.close(fd)
+
+          # (d) Insufficient VRAM -> 503 for cold load
+          write_vram(24576, 6000)
+          st, hdrs, body = post_chat("qwen4-atlas")
+          assert st == 503 and hdrs.get("x-should-retry") == "false" and "insufficient VRAM" in body["error"]["message"], (st, hdrs, body)
+
+          # (e) Model already running in llama-swap -> admitted even with low free VRAM
+          running_models.append({"model": "qwen4-atlas", "state": "ready"})
+          st, _, body = post_chat("qwen4-atlas")
+          assert st == 200 and body["model"] == "qwen4-atlas", (st, body)
+          # Hold STILL overrides even when already running!
+          open(hold_file, "wb").close()
+          st, hdrs, body = post_chat("qwen4-atlas")
+          assert st == 503 and hdrs.get("x-should-retry") == "false", (st, hdrs, body)
+          os.unlink(hold_file)
+      finally:
+          proc.terminate()
+          proc.wait(timeout=5)
+          upstream.shutdown()
+      PY
+
             touch "$out"
     ''

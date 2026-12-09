@@ -150,6 +150,12 @@
         packageName = "infernix-gpu-admission";
       };
 
+    mkBenchPackageWithCrane = pkgs:
+      mkCargoPackageWithCrane {
+        inherit pkgs;
+        packageName = "infernix-bench";
+      };
+
     mkLbPackage = system:
       mkLbPackageWithCrane (import nixpkgs {
         inherit system;
@@ -170,6 +176,12 @@
 
     mkGpuAdmissionPackage = system:
       mkGpuAdmissionPackageWithCrane (import nixpkgs {
+        inherit system;
+        overlays = [rust-overlay.overlays.default];
+      });
+
+    mkBenchPackage = system:
+      mkBenchPackageWithCrane (import nixpkgs {
         inherit system;
         overlays = [rust-overlay.overlays.default];
       });
@@ -284,6 +296,7 @@
       infernix-workerd = mkWorkerdPackage system;
       infernix-image-run = mkImageRunPackage system;
       infernix-gpu-admission = mkGpuAdmissionPackage system;
+      infernix-bench = mkBenchPackage system;
       visualRubricPackage =
         if
           builtins.hasAttr "packages" visual-rubric
@@ -303,7 +316,7 @@
         else null;
     in
       {
-        inherit infernix-gpu-admission infernix-image-run infernix-lb infernix-workerd;
+        inherit infernix-bench infernix-gpu-admission infernix-image-run infernix-lb infernix-workerd;
         # TODO(animation G2): package the Python adapters while G2 owns
         # `adapters/**`. Each adapter becomes one package here and one entry in
         # the workload-fabric `adapters` option; do not guess their layout.
@@ -329,6 +342,11 @@
     apps = forAllSystems (system: let
       pkgs = nixpkgs.legacyPackages.${system};
     in {
+      infernix-bench = {
+        type = "app";
+        program = "${self.packages.${system}.infernix-bench}/bin/infernix-bench";
+      };
+
       deploy-pages = plinth.lib.${system}.mkDeployPagesApp {
         domain = "infernix.tartanoglu.com";
       };
@@ -360,6 +378,7 @@
         inherit pkgs;
         flake = ".";
         paths = with self.packages.${system}; [
+          infernix-bench
           infernix-lb
           infernix-workerd
           infernix-image-run

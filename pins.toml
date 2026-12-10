@@ -1,7 +1,6 @@
 [flake.holds]
 harbor-py = "Keep the Harbor Python packaging revision used by Headroom."
 harbor-rs = "Keep the Harbor Rust toolchain and CI revision paired with the qualified Simit update."
-hermes-agent = "Keep the temporary fork revision until NousResearch/hermes-agent#75946 lands."
 
 [packages.codex-acp]
 source = { type = "github-release", repo = "agentclientprotocol/codex-acp", tag_prefix = "v" }

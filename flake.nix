@@ -32,11 +32,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    nix-pklx = {
-      url = "git+https://github.com/caniko/nix-pklx.git";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     openpencil = {
       # Consume the dependent integration branch until the minimal flake PR
       # lands; this branch contains the manifest/runtime surface.
@@ -51,18 +46,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.harbor-meta.follows = "harbor-rs/harbor-meta";
     };
-
-    hermes-agent = {
-      # Temporary fork pin until NousResearch/hermes-agent#75946 lands.
-      url = "github:caniko/hermes-agent/9748d68ece1db36ae7116c48e0b74912ba4a99d9";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    hermes-webui = {
-      url = "github:caniko/hermes-webui";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.hermes-agent.follows = "hermes-agent";
-    };
   };
 
   outputs = {
@@ -74,11 +57,8 @@
     harbor-rs,
     harbor-py,
     fleetix,
-    nix-pklx,
     openpencil,
     rust-overlay,
-    hermes-agent,
-    hermes-webui,
   }: let
     # infernix's outputs serve AI/ML hosts with discrete GPUs (CUDA on
     # NVIDIA, ROCm on AMD) and llama.cpp/ollama builds whose upstreams
@@ -202,30 +182,14 @@
         _module.args.infernixVisualRubric = visual-rubric;
       };
       default = {
-        lib,
         pkgs,
         ...
       }: {
-        imports =
-          [
-            ./modules/nixos
-            ./modules/nixos/hermes-dashboard-instances.nix
-            # Re-export upstream NixOS modules under the same default import
-            # path so consumers get their options for free.
-            hermes-agent.nixosModules.default
-          ]
-          ++ lib.optional
-          (hermes-agent.nixosModules ? instances)
-          hermes-agent.nixosModules.instances
-          ++ [
-            hermes-webui.nixosModules.default
-          ];
+        imports = [./modules/nixos];
         # Thread the locked nixos-unstable nixpkgs flake into the module tree
         # so ollama / llama-cpp / llama-swap can re-instantiate it with the
         # consumer's own system + config (GPU flags, allowUnfree, etc.).
         _module.args.infernixBleedingNixpkgs = nixpkgs;
-        _module.args.infernixHermesAgent = hermes-agent;
-        _module.args.infernixHermesWebui = hermes-webui;
         _module.args.infernixVisualRubric = visual-rubric;
         _module.args.infernixCodexAcp = self.packages.${pkgs.stdenv.hostPlatform.system}.codex-acp;
         _module.args.infernixSelf = self;
@@ -274,10 +238,6 @@
       # Opt-in sub-module that writes programs.visual-rubric.* from the
       # services.infernix.visual-rubric outputs.
       visualRubric = import ./modules/home-manager/visual-rubric-programs.nix;
-      # Opt-in sub-module that wires hermes CLI providers from
-      # services.infernix.endpoints. Only import for users that also
-      # configure services.infernix.hermes-agent.
-      hermes-agent = import ./modules/home-manager/hermes-agent-programs.nix;
       openpencil = {...}: {
         imports = [
           fleetix.homeModules.mcp
@@ -349,26 +309,6 @@
 
       deploy-pages = plinth.lib.${system}.mkDeployPagesApp {
         domain = "infernix.tartanoglu.com";
-      };
-
-      hermes-models-export = {
-        type = "app";
-        program = "${pkgs.writeShellApplication {
-          name = "hermes-models-export";
-          runtimeInputs = [
-            nix-pklx.packages.${system}.pklx
-            pkgs.coreutils
-          ];
-          text = ''
-            input="''${1:-lib/hermes/ModelRouting.pkl}"
-            output="''${2:-lib/hermes/model-routing.nix}"
-            tmp="$(mktemp)"
-            trap 'rm -f "$tmp"' EXIT
-            pklx eval "$input" -o "$tmp"
-            mv "$tmp" "$output"
-            echo "Wrote $output from $input"
-          '';
-        }}/bin/hermes-models-export";
       };
     }
     // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -587,7 +527,7 @@
           }
         ];
       };
-      hermesAgentSample = nixpkgs.lib.nixosSystem {
+      cloudRouterSample = nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
           self.nixosModules.default
@@ -602,10 +542,10 @@
                   topology = {
                     hosts.atlas = {
                       network = {
-                        lanIp = "192.168.178.88";
-                        directLinkIp = "10.10.0.1";
+                        lanIp = "192.0.2.88";
+                        directLinkIp = "198.51.100.1";
                       };
-                      links.wg-home.address = "10.123.0.5";
+                      links.wg-home.address = "203.0.113.5";
                     };
                   };
                   hostName = "atlas";
@@ -619,128 +559,12 @@
               };
               loadBalancer = {
                 enable = true;
-                host = "192.168.178.31";
+                host = "192.0.2.31";
                 port = 8014;
               };
             };
 
             services.infernix.cloud-router.enable = true;
-
-            services.infernix.hermes-agent = {
-              enable = true;
-              environmentFiles = ["/run/secrets/hermes-env"];
-              envFile = {
-                literals.MATRIX_SESSION_SCOPE = "auto";
-                secrets.MATRIX_PASSWORD = "/run/secrets/matrix-password";
-              };
-              prune.enable = true;
-              modelRouting = {
-                enable = true;
-                profile = {
-                  providers = {
-                    cloud-router = {
-                      urlSource = "cloudRouter";
-                      models = {
-                        "deepseek-v4-flash" = {};
-                        "mimo-v2.5-pro" = {};
-                      };
-                    };
-                    local-fleet = {
-                      urlSource = "fleetLoadBalancer";
-                      defaultModel = "qwen3-vl-8b";
-                      models."qwen3-vl-8b".context_length = 4096;
-                    };
-                    meridian = {
-                      urlSource = "literal";
-                      baseUrl = "http://127.0.0.1:3460";
-                      apiMode = "anthropic_messages";
-                    };
-                  };
-                  model = {
-                    default = "gpt-5.5";
-                    provider = "openai-codex";
-                  };
-                  modelAliases."vision-local" = {
-                    model = "qwen3-vl-8b";
-                    provider = "local-fleet";
-                  };
-                  fallbackModel = [
-                    {
-                      model = "deepseek-v4-flash";
-                      provider = "cloud-router";
-                    }
-                  ];
-                  auxiliary = {
-                    vision = {
-                      model = "qwen3-vl-8b";
-                      provider = "local-fleet";
-                    };
-                    compression = {
-                      model = "deepseek-v4-flash";
-                      provider = "cloud-router";
-                    };
-                  };
-                };
-              };
-              settings = {
-                toolsets = ["all"];
-                moa = {
-                  default_preset = "gpt55_dsflash";
-                  presets = {
-                    gpt55_dsflash = {
-                      reference_models = [
-                        {
-                          model = "deepseek-v4-flash";
-                          provider = "cloud-router";
-                        }
-                      ];
-                      aggregator = {
-                        model = "gpt-5.5";
-                        provider = "openai-codex";
-                      };
-                      enabled = true;
-                    };
-                  };
-                };
-              };
-              mcpServers.fixture = {
-                command = "fixture-mcp";
-                args = ["--stdio"];
-              };
-              scheduledSettings = {
-                enable = true;
-                timeZone = "America/Los_Angeles";
-                restartService = true;
-                profiles = {
-                  day.settingsOverlay.moa.default_preset = "gpt55_mimo";
-                  night.settingsOverlay.moa.default_preset = "gpt55_dsflash";
-                };
-                switches = {
-                  day = {
-                    profile = "day";
-                    onCalendar = "*-*-* 09:00:00";
-                  };
-                  night = {
-                    profile = "night";
-                    onCalendar = "*-*-* 17:00:00";
-                  };
-                };
-              };
-              instances.iris = {
-                enable = true;
-                stateDir = "/srv/hermes-iris";
-                allowedToolsets = ["web" "vision"];
-                readOnlyState = true;
-                settings.toolsets = ["all"];
-                envFile.literals.MATRIX_SESSION_SCOPE = "room";
-              };
-            };
-
-            services.infernix.hermes-dashboard.instances.iris = {
-              enable = true;
-              port = 9120;
-              stateDir = "/srv/hermes-iris";
-            };
           }
         ];
       };
@@ -753,7 +577,7 @@
 
             services.infernix.fleet = {
               nodes.atlas = {
-                lanIp = "192.168.178.88";
+                lanIp = "192.0.2.88";
                 models.qwen3-vl-8b = {
                   name = "qwen3-vl-8b";
                   capabilities = ["chat"];
@@ -1456,9 +1280,6 @@
         ];
       };
       colibriBadAssertions = cfg: cfg.config.services.infernix.colibri.evalChecks;
-      hermesScheduledSwitch =
-        builtins.head (nixpkgs.lib.splitString " "
-          (toString hermesAgentSample.config.systemd.services."hermes-agent-scheduled-settings-day".serviceConfig.ExecStart));
     in {
       optional-engine-dependencies = assert !(self.inputs ? colibri);
       assert !(self.packages.${system} ? colibri-hip) && !(self.packages.${system} ? colibri-cuda);
@@ -1549,62 +1370,21 @@
 
       # The router must refuse what it cannot serve instead of answering from
       # another vendor. Rejections happen before any upstream call or key lookup.
-      cloud-router = pkgs.runCommand "infernix-cloud-router-check" {nativeBuildInputs = [pkgs.curl];} ''
-        ${hermesAgentSample.config.systemd.services.infernix-cloud-router.serviceConfig.ExecStart} &
-        for _ in $(seq 50); do curl -fsS http://127.0.0.1:2099/health >/dev/null 2>&1 && break; sleep 0.2; done
-        code() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:2099$1"; }
-        test "$(code /v1/chat/completions '{"model":"claude-sonnet-5-5"}')" = 400
-        test "$(code /v1/messages '{"model":"deepseek-v4-flash"}')" = 400
-        # A routed model passes routing and stops only at its missing key.
-        test "$(code /v1/chat/completions '{"model":"deepseek-v4-flash"}')" = 500
-        kill %1
-        touch "$out"
-      '';
-
-      hermes-agent = pkgs.runCommand "infernix-hermes-agent-check" {} ''
-        settings='${builtins.toJSON hermesAgentSample.config.services.hermes-agent.settings}'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.model.default == "gpt-5.5"'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.custom_providers[] | select(.name == "local-fleet" and .base_url == "http://192.168.178.31:8014/v1" and .models."qwen3-vl-8b".context_length == 4096)'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.custom_providers[] | select(.name == "cloud-router" and .base_url == "http://127.0.0.1:2099/v1" and (has("api_mode") | not))'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.custom_providers[] | select(.name == "meridian" and .base_url == "http://127.0.0.1:3460" and .api_mode == "anthropic_messages")'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.auxiliary.vision.model == "qwen3-vl-8b"'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.fallback_model[0].provider == "cloud-router"'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.moa.default_preset == "gpt55_dsflash"'
-        printf '%s' "$settings" | ${pkgs.jq}/bin/jq -e '.mcp_servers.fixture.command == "fixture-mcp" and .mcp_servers.fixture.args == ["--stdio"]'
-        day_config="$(${pkgs.gnugrep}/bin/grep -oE '/nix/store/[a-z0-9]{32}-hermes-agent-day-config.yaml' ${pkgs.lib.escapeShellArg hermesScheduledSwitch})"
-        night_config="$(${pkgs.gnugrep}/bin/grep -oE '/nix/store/[a-z0-9]{32}-hermes-agent-night-config.yaml' ${pkgs.lib.escapeShellArg hermesScheduledSwitch})"
-        ${pkgs.jq}/bin/jq -e '.mcp_servers.fixture.command == "fixture-mcp" and .moa.default_preset == "gpt55_mimo"' "$day_config"
-        ${pkgs.jq}/bin/jq -e '.mcp_servers.fixture.command == "fixture-mcp" and .moa.default_preset == "gpt55_dsflash"' "$night_config"
-        test "${hermesAgentSample.config.systemd.timers."hermes-agent-scheduled-settings-day".timerConfig.OnCalendar}" = "*-*-* 09:00:00 America/Los_Angeles"
-        test "${hermesAgentSample.config.systemd.timers."hermes-agent-scheduled-settings-night".timerConfig.OnCalendar}" = "*-*-* 17:00:00 America/Los_Angeles"
-        case ${pkgs.lib.escapeShellArg (toString hermesAgentSample.config.systemd.services."hermes-agent-scheduled-settings-day".serviceConfig.ExecStart)} in
-          *"--restart"*) ;;
-          *) echo "day schedule service does not restart hermes-agent" >&2; exit 1 ;;
-        esac
-        case ${pkgs.lib.escapeShellArg hermesAgentSample.config.systemd.services.hermes-agent-env.serviceConfig.ExecStart} in
-          *'/bin/infernix-env-file" "--output-path" "/run/hermes-agent/env" "--literal" "MATRIX_SESSION_SCOPE=auto" "--secret" "MATRIX_PASSWORD=/run/secrets/matrix-password"') ;;
-          *) echo "unexpected hermes-agent-env command" >&2; exit 1 ;;
-        esac
-        test '${builtins.toJSON hermesAgentSample.config.systemd.services.hermes-agent.serviceConfig.EnvironmentFile}' = '["/run/hermes-agent/env"]'
-        test '${builtins.toJSON hermesAgentSample.config.systemd.services.hermes-agent-iris.serviceConfig.EnvironmentFile}' = '["/run/hermes-agent-iris/env"]'
-        test "${hermesAgentSample.config.systemd.services.hermes-agent-iris-env.serviceConfig.Group}" = "${hermesAgentSample.config.services.infernix.hermes-agent.instances.iris.group}"
-        test "${hermesAgentSample.config.systemd.timers.hermes-agent-session-prune.timerConfig.OnCalendar}" = "daily"
-        test "${toString (hermesAgentSample.config.systemd.services ? hermes-agent-iris-session-prune)}" = ""
-        test "${hermesAgentSample.config.services.infernix.fleet.nodes.atlas.address}" = "192.168.178.88"
-        test "${hermesAgentSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl}" = "http://192.168.178.88:8013"
-        test "${fleetLegacyLanIpSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl}" = "http://192.168.178.88:8013"
-        test "${hermesAgentSample.config.services.hermes-agent.user}" = "hermes"
-        test "${hermesAgentSample.config.services.hermes-agent.group}" = "hermes"
-        test "${hermesAgentSample.config.systemd.services.hermes-agent-iris.serviceConfig.User}" = "hermes-iris"
-        test "${hermesAgentSample.config.systemd.services.hermes-agent-iris.environment.HERMES_HOME}" = "/srv/hermes-iris/.hermes"
-        test "${hermesAgentSample.config.systemd.services.hermes-agent-iris.environment.HERMES_ALLOWED_TOOLSETS}" = "web,vision"
-        test "${hermesAgentSample.config.systemd.services.hermes-agent-iris.serviceConfig.WorkingDirectory}" = "/srv/hermes-iris/workspace"
-        printf '%s\n' '${builtins.toJSON hermesAgentSample.config.services.hermes-agent.instances.iris.settings}' | ${pkgs.jq}/bin/jq -e '.moa.default_preset == "gpt55_dsflash"'
-        test "${nixpkgs.lib.boolToString (builtins.elem "/srv/hermes-iris/.hermes/config.yaml" hermesAgentSample.config.systemd.services.hermes-agent-iris.serviceConfig.ReadOnlyPaths)}" = "true"
-        test "${hermesAgentSample.config.systemd.services.hermes-dashboard-iris.serviceConfig.User}" = "hermes-iris"
-        test "${hermesAgentSample.config.systemd.services.hermes-dashboard-iris.environment.HERMES_HOME}" = "/srv/hermes-iris/.hermes"
-        touch "$out"
-      '';
+      cloud-router =
+        assert cloudRouterSample.config.services.infernix.fleet.nodes.atlas.address == "192.0.2.88";
+        assert cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
+        assert fleetLegacyLanIpSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
+        pkgs.runCommand "infernix-cloud-router-check" {nativeBuildInputs = [pkgs.curl];} ''
+          ${cloudRouterSample.config.systemd.services.infernix-cloud-router.serviceConfig.ExecStart} &
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:2099/health >/dev/null 2>&1 && break; sleep 0.2; done
+          code() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:2099$1"; }
+          test "$(code /v1/chat/completions '{"model":"claude-sonnet-5-5"}')" = 400
+          test "$(code /v1/messages '{"model":"deepseek-v4-flash"}')" = 400
+          # A routed model passes routing and stops only at its missing key.
+          test "$(code /v1/chat/completions '{"model":"deepseek-v4-flash"}')" = 500
+          kill %1
+          touch "$out"
+        '';
 
       visual-rubric-home = pkgs.runCommand "infernix-visual-rubric-home-check" {} ''
         grep -Fq 'mode = "direct"' ${visualRubricDirectConfig}
@@ -1930,30 +1710,6 @@
         ! printf '%s' "$profile" | ${pkgs.jq}/bin/jq -e 'tostring | test("opaque-fixture-reference|prompt|source")'
         touch "$out"
       '';
-
-      hermes-model-routing-sidecar =
-        pkgs.runCommand "infernix-hermes-model-routing-sidecar-check"
-        {
-          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-          nativeBuildInputs = [
-            nix-pklx.packages.${system}.pklx
-            pkgs.cacert
-            pkgs.diffutils
-            pkgs.jq
-            pkgs.nix
-          ];
-        } ''
-          export NIX_STATE_DIR="$TMPDIR/nix-state"
-          export NIX_LOG_DIR="$TMPDIR/nix-log"
-          export NIX_CONF_DIR="$TMPDIR/nix-conf"
-          mkdir -p "$NIX_STATE_DIR" "$NIX_LOG_DIR" "$NIX_CONF_DIR"
-
-          pklx eval ${./lib/hermes/ModelRouting.pkl} -o actual.nix
-          nix-instantiate --eval --json --strict actual.nix | jq -S -c . > actual.json
-          nix-instantiate --eval --json --strict ${./lib/hermes/model-routing.nix} | jq -S -c . > expected.json
-          diff -u actual.json expected.json
-          touch "$out"
-        '';
 
       llama-swap-extra-files = pkgs.runCommand "infernix-llama-swap-extra-files-check" {} ''
         case ${nixpkgs.lib.escapeShellArg llamaSwapExtraFilesSample.config.services.llama-swap.settings.models.test-model.cmd} in

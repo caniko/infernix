@@ -280,7 +280,7 @@ $ANIM_ROOT/.venvs/blender-cycles-hip/bin/python harness/run_job.py \
 ```
 
 triposg (nomad, over ssh): the venv's torch needs
-`LD_LIBRARY_PATH=/run/opengl-driver/lib` for the NixOS driver; apply all three
+`LD_LIBRARY_PATH=/run/opengl-driver/lib` for the NixOS driver; apply all
 patches in `triposg/patches/`:
 
 ```sh
@@ -530,10 +530,13 @@ after `realpath` comparison (`invalid_input`, 14). `cpuPolicy: permitted`
 (in practice `authoring`) skips the GPU guard, frames and encode.
 
 **triposg.** Upstream has no `pyproject.toml`. The adapter pins dependencies
-in its own pyproject and adds `$INFERNIX_TRIPOSG_CODE` to `sys.path`. Flatten
-the image onto white and crop to the sam2 mask box (`role: mask`). Import only
-`triposg` from the checkout; block `briarmbg`/`briaai` at runtime. A test checks
-that code references no BRIA loader.
+in its own pyproject, adds `$INFERNIX_TRIPOSG_CODE` to `sys.path` and loads
+weights from local files only. It blocks `briarmbg` and `briaai` imports.
+
+Supply a separate mask (`role: mask`) or a PNG with a transparent background
+and a nonempty foreground. The adapter crops to the mask and composites onto
+white. A separate mask takes precedence over alpha. If you set `maskRole`,
+the named input must exist.
 
 Verify `$INFERNIX_TRIPOSG_CODE` before hashing: `git rev-parse HEAD` must equal
 `code.commit`. Build the expected tree in a throwaway worktree of the same
@@ -541,7 +544,7 @@ repo (`git worktree add --detach`, then `git apply` each patch in order).
 Both `git diff --binary HEAD` and `git status --porcelain` must match that
 tree's outputs byte for byte.
 Only the exact checkout can reuse cache with identity
-`<head>+patches:<sha256 of the concatenated patches>`. Three patches in
+`<head>+patches:<sha256 of the concatenated patches>`. Four patches in
 `triposg/patches/` make fc5c409 runnable:
 
 1. Load `diso` lazily: only flash uses `DiffDMC`, and building the sdist
@@ -550,12 +553,14 @@ Only the exact checkout can reuse cache with identity
    the VAE and transformer (no diffusers release exports it) with
    `torch.nn.LayerNorm`. Output norm eps changes from `FP32LayerNorm`'s
    1e-6 to 1e-5: geometry is from patched TripoSG, not an upstream-certified build.
+4. Cast the VAE's positional embeddings back to the decoder dtype. Otherwise
+   the frequency buffer promotes queries to FP32 even with FP16 weights.
 
 `params.decoder`: `flash` (upstream default, needs `diso`) or `hierarchical`
 (`skimage` marching cubes on CPU for mesh extraction, not inference). The
-hierarchical pipeline dtype must match sampled coordinates (`precision: fp32`).
-Report the choice in `geometry.json` and `validation.findings`. Nomad lacks a
-CUDA toolkit; measurements above use `hierarchical`/`fp32`.
+adapter records the decoder and precision in `geometry.json` and reports
+hierarchical decoding in `validation.findings`. Nomad lacks a CUDA toolkit;
+select `hierarchical` explicitly. The measurements above used FP32.
 
 **kimodo.** Kimodo-SOMA-RP-v1.2 generates motion on reduced SOMA `somaskel30`
 and exports `somaskel77`. Use the low-level API, not the CLI, with SOMA defaults:

@@ -377,6 +377,18 @@ in
           "--cold-load-threshold-ms", "100",
       ])
 
+      def wait_for_observations(count):
+          # A Content-Length response can finish before the proxy logs upstream EOF.
+          deadline = time.monotonic() + 2
+          while True:
+              with open(status_path, encoding="utf-8") as handle:
+                  status = json.load(handle)
+              if status["total_observed"] >= count:
+                  return status
+              if time.monotonic() >= deadline:
+                  raise AssertionError(f"expected {count} observations, got {status}")
+              time.sleep(0.01)
+
       try:
           for _ in range(50):
               try:
@@ -398,6 +410,7 @@ in
           body = resp.read()
           assert resp.status == 200 and b"[DONE]" in body
           conn.close()
+          wait_for_observations(1)
 
           # (b) Short direct request
           conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
@@ -405,6 +418,7 @@ in
           resp = conn.getresponse()
           assert resp.status == 200 and resp.read() == b'{"ok":true}'
           conn.close()
+          wait_for_observations(2)
 
           # (c) LB-routed request
           conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
@@ -412,6 +426,7 @@ in
           resp = conn.getresponse()
           assert resp.status == 200 and resp.read() == b'{"ok":true}'
           conn.close()
+          status = wait_for_observations(3)
 
           files = sorted(glob.glob(os.path.join(log_dir, "proxy-ingress-*.ndjson")))
           assert len(files) == 1, f"expected 1 ndjson file, got {files}"
@@ -431,7 +446,6 @@ in
 
           assert lb["route"] == "lb", lb
 
-          status = json.load(open(status_path, encoding="utf-8"))
           assert status["total_observed"] == 3 and status["in_flight"] == 0 and status["boottime_ns"] > 0, status
       finally:
           proc.terminate()

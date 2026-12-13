@@ -1,0 +1,12 @@
+diff --git a/triposg/models/autoencoders/autoencoder_kl_triposg.py b/triposg/models/autoencoders/autoencoder_kl_triposg.py
+--- a/triposg/models/autoencoders/autoencoder_kl_triposg.py
++++ b/triposg/models/autoencoders/autoencoder_kl_triposg.py
+@@ -502,7 +502,7 @@
+ 
+         for i in range(0, num_points, num_chunks):
+             queries = xyz_samples[:, i : i + num_chunks, :].to(z.device, dtype=z.dtype)
+-            queries = self.embedder(queries)
++            queries = self.embedder(queries).to(dtype=z.dtype)
+ 
+             z_, kv_cache = self.decoder(z, queries, kv_cache)
+             dec.append(z_ if not to_cpu else z_.cpu())

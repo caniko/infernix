@@ -69,9 +69,13 @@ in {
     }
     else if vendor == "nvidia"
     then {
+      # CUDA NVRTC / JIT mappings require write+execute memory
+      MemoryDenyWriteExecute = mkForce false;
       DevicePolicy = mkForce "auto";
       ProcSubset = mkForce "all";
       LimitMEMLOCK = "infinity";
+      # GPU device nodes and /run/infernix/gpu/*.lock (root:render 0660)
+      SupplementaryGroups = ["video" "render"];
       Environment = envVars;
     }
     else if vendor == "intel"

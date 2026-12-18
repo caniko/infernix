@@ -10,7 +10,6 @@
     ./ponytail.nix
     ./headroom.nix
     ./goose.nix
-    ./hermes-agent.nix
     ./ollama-aliases.nix
     ./skill-telemetry.nix
     ./visual-rubric.nix

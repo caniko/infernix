@@ -6,9 +6,6 @@
     ./comfyui.nix
     ./fleet.nix
     ./gpu-admission.nix
-    ./hermes-agent.nix
-    ./hermes-dashboard.nix
-    ./hermes-webui.nix
     ./gpu.nix
     ./load-balancer.nix
     ./node.nix

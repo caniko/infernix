@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """TripoSG image-to-3D on nomad (CUDA).
 
-Masks come from the envelope inputs (stage N-1's SAM 2.1 masks), never from a
-background-removal model: upstream's default pipeline downloads
-`briaai/RMBG-1.4`, which is non-commercial. That code lives in TripoSG's
-`scripts/` helpers, so this adapter imports only the `triposg` package and
-installs an import blocker that refuses `briarmbg` outright.
+Use a supplied SAM mask or the alpha channel of a pre-masked PNG.
+Only the provisioned triposg package and local weights are needed; never
+load the upstream background-removal scripts.
 """
 
 import hashlib
@@ -38,8 +36,7 @@ class _BlockBackgroundRemoval(importlib.abc.MetaPathFinder):
     """Refuse to import a BRIA RMBG background remover."""
 
     def find_spec(self, fullname, path=None, target=None):
-        root = fullname.split(".")[0].lower()
-        if root in FORBIDDEN_MODULES:
+        if any(part in FORBIDDEN_MODULES for part in fullname.lower().split(".")):
             raise ImportError(f"triposg adapter refuses background removal: {fullname}")
         return None
 
@@ -78,6 +75,7 @@ def load_pipeline(source, revision, dtype=torch.float16):
     pipeline = TripoSGPipeline.from_pretrained(
         source,
         revision=revision,
+        local_files_only=True,
         torch_dtype=dtype,
     )
     return pipeline.to(adapter.device_string())
@@ -112,13 +110,22 @@ def produce(context):
     image_role = params.get("imageRole") or "image"
     mask_role = params.get("maskRole") or "mask"
     image_item, image_path = context.inputs_for(image_role)[0]
-    mask_item, mask_path = context.inputs_for(mask_role)[0]
+    if mask_role == image_role:
+        raise AdapterError(14, "image and mask must have distinct roles")
 
-    with Image.open(image_path) as handle:
-        image = handle.copy()
-    with Image.open(mask_path) as handle:
-        mask = handle.copy()
-    composed = compose_on_white(image, mask)
+    with Image.open(image_path) as image:
+        if params.get("maskRole") or any(item.role == mask_role for item, _ in context.inputs):
+            mask_item, mask_path = context.inputs_for(mask_role)[0]
+            with Image.open(mask_path) as mask:
+                composed = compose_on_white(image, mask)
+        else:
+            if image.format != "PNG" or "A" not in image.getbands():
+                raise AdapterError(14, "supply a mask or a PNG with an alpha channel")
+            alpha = image.getchannel("A")
+            if alpha.getextrema()[0] != 0:
+                raise AdapterError(14, "pre-masked PNG requires a transparent background")
+            composed = compose_on_white(image, alpha)
+            mask_item = image_item
 
     dtype = pipeline_dtype(context.profile, params)
     source, revision = weights_path(context.profile)

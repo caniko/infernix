@@ -178,7 +178,9 @@ class FakeContext:
 
 class TripoTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="triposg-adapter-"))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="triposg-adapter-")))
+        # The fake pipeline needs a seeded generator, not a CUDA runtime.
+        self.enterContext(mock.patch.object(adapter.adapter, "device_string", return_value="cpu"))
         gpu._SELECTED_DEVICE = 0
         self.addCleanup(setattr, gpu, "_SELECTED_DEVICE", None)
         image = Image.new("RGB", (20, 20), (10, 10, 10))
@@ -383,12 +385,44 @@ class TripoTests(unittest.TestCase):
             adapter.produce(self.context(params={"decoder": "marching"}))
         self.assertEqual(caught.exception.code, 14)
 
-    def test_mask_input_is_required(self):
+    def test_rgb_requires_a_separate_mask(self):
         with self.assertRaises(AdapterError) as caught:
             adapter.produce(
                 self.context(inputs=[(Item("image", "a" * 64), self.image_path)])
             )
         self.assertEqual(caught.exception.code, 14)
+
+    def test_pre_masked_png_uses_alpha_without_a_separate_mask(self):
+        with Image.open(self.image_path) as image, Image.open(self.mask_path) as mask:
+            image.putalpha(mask)
+            image.save(self.root / "masked.png")
+        pipeline = FakePipeline()
+        adapter.load_pipeline = lambda *args: pipeline
+        context = self.context(inputs=[(Item("image", "a" * 64), self.root / "masked.png")])
+        adapter.produce(context)
+        composed = pipeline.calls[0]["image"]
+        self.assertEqual(composed.size, (12, 12))
+        self.assertEqual(composed.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(composed.getpixel((6, 6)), (200, 180, 160))
+        report = json.loads((context.output_directory / "geometry.json").read_text())
+        self.assertEqual(report["maskSha256"], report["inputSha256"])
+
+    def test_opaque_or_empty_alpha_is_not_a_mask(self):
+        context = self.context(inputs=[(Item("image", "a" * 64), self.image_path)])
+        for alpha in (255, 0):
+            Image.new("RGBA", (8, 8), (0, 0, 0, alpha)).save(self.image_path)
+            with self.subTest(alpha=alpha), self.assertRaises(AdapterError) as caught:
+                adapter.produce(context)
+            self.assertEqual(caught.exception.code, 14)
+
+    def test_named_mask_cannot_silently_fall_back_to_alpha(self):
+        path = self.root / "masked.png"
+        with Image.open(self.image_path) as image, Image.open(self.mask_path) as mask:
+            image.putalpha(mask)
+            image.save(path)
+        context = self.context(params={"maskRole": "sam"}, inputs=[(Item("image", "a" * 64), path)])
+        with self.assertRaisesRegex(AdapterError, "sam"):
+            adapter.produce(context)
 
     def test_compose_crops_to_the_mask_with_padding(self):
         image = Image.new("RGB", (40, 40), (0, 0, 0))
@@ -439,6 +473,19 @@ class TripoTests(unittest.TestCase):
         with self.assertRaises(ImportError):
             adapter.load_pipeline("unused", "abc", __import__("torch").float16)
         self.assertIn(str(code), sys.path)
+
+    def test_image_cannot_double_as_a_luminance_mask(self):
+        with self.assertRaisesRegex(AdapterError, "distinct roles"):
+            adapter.produce(self.context(params={"maskRole": "image"}))
+
+    def test_packaged_background_remover_is_refused(self):
+        package = self.root / "scripts"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "briarmbg.py").touch()
+        with mock.patch.object(sys, "path", [str(self.root), *sys.path]), mock.patch.dict(sys.modules):
+            with self.assertRaisesRegex(ImportError, "refuses background removal"):
+                __import__("scripts.briarmbg")
 
     def test_bria_rmbg_import_is_refused(self):
         for name in ("briarmbg", "briaai.rmbg", "briaai"):

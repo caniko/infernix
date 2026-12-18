@@ -793,6 +793,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "infernix-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "infernix-gpu-admission"
 version = "0.1.0"
 dependencies = [

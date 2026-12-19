@@ -17,7 +17,7 @@
     };
 
     plinth = {
-      url = "github:caniko/plinth/7ee19cff0f32637071b8b0e5badb8099ee8511fc";
+      url = "github:caniko/plinth/189572e2740296244ac5ebd2f6a6d3ed0c767cf0";
       # Plinth pins nixpkgs to its Cargo.lock's Dioxus CLI contract.
       inputs.flake-parts.follows = "flake-parts";
       inputs.harbor-rs.follows = "harbor-rs";

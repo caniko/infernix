@@ -180,12 +180,13 @@ impl Hub {
                                     warn!(%error, provider = b.cfg.id, wake = id, "wake settlement failed");
                                 }
                             }
-                            Ok(Action::Idle) => {
+                            Ok(Action::Idle(wake_id)) => {
                                 let m = &b.cfg.models[0];
                                 match client
                                     .post(format!("{url}/wakes/idle"))
                                     .header(header::AUTHORIZATION, &controller)
                                     .json(&json!({
+                                        "wakeId": wake_id,
                                         "providerId": b.cfg.id,
                                         "modelId": m.id,
                                         "revision": m.revision,
@@ -195,10 +196,15 @@ impl Hub {
                                     .and_then(|r| r.error_for_status())
                                 {
                                     Ok(_) => {
-                                        b.snapshot.lock().unwrap().hub_idle_confirmed = true;
+                                        let mut s = b.snapshot.lock().unwrap();
+                                        if s.pending_idle_wake_id.as_deref()
+                                            == Some(wake_id.as_str())
+                                        {
+                                            s.pending_idle_wake_id = None;
+                                        }
                                     }
                                     Err(error) => {
-                                        warn!(%error, provider = b.cfg.id, "wake idle transition failed");
+                                        warn!(%error, provider = b.cfg.id, wake = wake_id, "wake idle transition failed");
                                     }
                                 }
                             }
@@ -665,11 +671,11 @@ fn verified_template(spec: &Value, d: &Deployment, m: &ModelConfig) -> bool {
             })
         })
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Action<'a> {
     None,
     Settle(&'a str, bool),
-    Idle,
+    Idle(String),
 }
 struct ScalingDownGuard<'a>(&'a Backend);
 impl Drop for ScalingDownGuard<'_> {
@@ -700,14 +706,11 @@ async fn reconcile<'a>(
     };
     let mut scale = None;
     let mut settle = None;
-    let mut need_idle = false;
+    let mut idle_wake = None;
     let mut _scale_guard = None;
     {
         let mut s = b.snapshot.lock().unwrap();
         s.pod_status(status.ready);
-        if status.replicas > 0 {
-            s.hub_idle_confirmed = false;
-        }
         if let Some(w) = wake {
             if w.remaining_ms <= 0
                 || w.manifest_digest != d.manifest_digest
@@ -724,14 +727,17 @@ async fn reconcile<'a>(
                     scale = Some(1);
                 } else if status.ready && s.decision(m, w.capability, true) == Decision::Ready {
                     s.hinted = None;
+                    s.active_wake_id = Some(w.id.clone());
+                    s.pending_idle_wake_id = None;
                     settle = Some((w.id.as_str(), true));
                 }
             }
         } else if status.replicas == 0 {
             s.draining = false;
-            if !s.hub_idle_confirmed {
-                need_idle = true;
+            if let Some(wake_id) = s.active_wake_id.take() {
+                s.pending_idle_wake_id = Some(wake_id);
             }
+            idle_wake = s.pending_idle_wake_id.clone();
         } else if status.replicas == 1
             && !s.draining
             && s.last_used.elapsed() >= Duration::from_secs(900)
@@ -746,7 +752,6 @@ async fn reconcile<'a>(
             scale = Some(0);
         }
     }
-    let mut idled = false;
     if let Some(replicas) = scale {
         api.patch(d, &status.version, replicas).await?;
         if replicas == 0 {
@@ -754,16 +759,18 @@ async fn reconcile<'a>(
             s.draining = false;
             s.scaling_down = false;
             s.hinted = None;
-            s.hub_idle_confirmed = false;
+            if let Some(wake_id) = s.active_wake_id.take() {
+                s.pending_idle_wake_id = Some(wake_id);
+            }
+            idle_wake = s.pending_idle_wake_id.clone();
             s.pod_status(false);
-            idled = true;
         }
     }
     drop(_scale_guard);
     if let Some((id, ready)) = settle {
         Ok(Action::Settle(id, ready))
-    } else if idled || need_idle {
-        Ok(Action::Idle)
+    } else if let Some(wake_id) = idle_wake {
+        Ok(Action::Idle(wake_id))
     } else {
         Ok(Action::None)
     }

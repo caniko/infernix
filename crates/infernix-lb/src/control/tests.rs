@@ -193,7 +193,7 @@ async fn five_minute_bringup_and_stream_safe_idle_drain() {
     );
     assert_eq!(
         reconcile(&cluster, &b, d, None).await.unwrap(),
-        Action::Idle
+        Action::Idle("wake".into())
     );
     assert_eq!(*cluster.patches.lock().unwrap(), [1, 0]);
 }
@@ -494,7 +494,11 @@ async fn status_error_leaves_unobserved_and_rejected_429_wake_preserves_drain() 
             .decision(&b.cfg.models[0], Capability::Chat, true),
         Decision::Ready
     );
-    b.snapshot.lock().unwrap().draining = true;
+    {
+        let mut s = b.snapshot.lock().unwrap();
+        s.draining = true;
+        s.active_wake_id = Some("wake-429".into());
+    }
     let _ = router(state.clone())
         .oneshot(request("Bearer user"))
         .await
@@ -504,7 +508,7 @@ async fn status_error_leaves_unobserved_and_rejected_429_wake_preserves_drain() 
     assert!(b.snapshot.lock().unwrap().draining);
     assert_eq!(
         reconcile(&cluster, &b, d, None).await.unwrap(),
-        Action::Idle
+        Action::Idle("wake-429".into())
     );
     assert_eq!(*cluster.patches.lock().unwrap(), [0]);
 }
@@ -582,7 +586,11 @@ async fn scale_down_blocks_streaming_admission_and_equal_priority_warm_preempts_
         Action::None
     );
     health::refresh(&state, &state.client).await;
-    b.snapshot.lock().unwrap().draining = true;
+    {
+        let mut s = b.snapshot.lock().unwrap();
+        s.draining = true;
+        s.active_wake_id = Some("wake-drain".into());
+    }
     let c_task = cluster.clone();
     let b_task = b.clone();
     let task = tokio::spawn(async move {
@@ -606,12 +614,12 @@ async fn scale_down_blocks_streaming_admission_and_equal_priority_warm_preempts_
     cluster.release.notify_one();
     task.await.unwrap();
     assert!(!b.snapshot.lock().unwrap().scaling_down);
-    // Unconfirmed zero-replica state continues emitting Action::Idle until Hub confirms.
+    // Unconfirmed zero-replica state continues emitting Action::Idle(wake_id) until Hub confirms.
     assert_eq!(
         reconcile(cluster.as_ref(), &b, d, None).await.unwrap(),
-        Action::Idle
+        Action::Idle("wake-drain".into())
     );
-    b.snapshot.lock().unwrap().hub_idle_confirmed = true;
+    b.snapshot.lock().unwrap().pending_idle_wake_id = None;
     assert_eq!(
         reconcile(cluster.as_ref(), &b, d, None).await.unwrap(),
         Action::None

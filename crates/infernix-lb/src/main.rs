@@ -367,17 +367,77 @@ async fn chat_completions(
     }
 }
 
-fn has_image(value: &Value) -> bool {
-    match value {
-        Value::Array(values) => values.iter().any(has_image),
-        Value::Object(map) => map.iter().any(|(key, v)| {
-            matches!(
-                key.as_str(),
-                "image" | "images" | "image_url" | "input_image" | "image_data" | "pixel_values"
-            ) || (key == "type" && v.as_str().is_some_and(|s| s.contains("image")))
-                || has_image(v)
-        }),
+fn has_image(body: &Value) -> bool {
+    let Some(root) = body.as_object() else {
+        return false;
+    };
+    if ["images", "image_data", "pixel_values"]
+        .into_iter()
+        .any(|key| root.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    root.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(message_has_image))
+}
+
+fn message_has_image(message: &Value) -> bool {
+    let Some(map) = message.as_object() else {
+        return false;
+    };
+    if ["images", "image_data", "pixel_values"]
+        .into_iter()
+        .any(|key| map.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    match map.get("content") {
+        Some(Value::Array(parts)) => parts.iter().any(content_part_has_image),
+        Some(Value::Object(part)) => content_part_object_has_image(part),
         _ => false,
+    }
+}
+
+fn content_part_has_image(part: &Value) -> bool {
+    part.as_object().is_some_and(content_part_object_has_image)
+}
+
+fn content_part_object_has_image(part: &serde_json::Map<String, Value>) -> bool {
+    if part
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.contains("image"))
+    {
+        return true;
+    }
+    if [
+        "image",
+        "images",
+        "image_url",
+        "input_image",
+        "image_data",
+        "pixel_values",
+    ]
+    .into_iter()
+    .any(|key| part.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    match part.get("content") {
+        Some(Value::Array(parts)) => parts.iter().any(content_part_has_image),
+        Some(Value::Object(nested)) => content_part_object_has_image(nested),
+        _ => false,
+    }
+}
+
+fn has_non_empty_payload(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
     }
 }
 
@@ -1079,6 +1139,139 @@ pinned_projector_sha256 = "{}"
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_and_schema_image_keys_do_not_require_vision_capability() {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"chat-only"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().await.push(body);
+                        Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+request_timeout_secs = 30
+
+[listen]
+host = "127.0.0.1"
+port = 8014
+
+[[backends]]
+id = "atlas"
+base_url = "{base_url}"
+health_url = "{base_url}/healthz"
+priority = 30
+weight = 1
+max_in_flight = 1
+
+[[backends.models]]
+id = "chat-only"
+name = "chat-only"
+capabilities = ["chat"]
+"#
+        ))
+        .expect("parse TOML");
+        let backends: Arc<Vec<_>> = Arc::new(
+            cfg.backends
+                .into_iter()
+                .map(|b| {
+                    Arc::new(Backend {
+                        cfg: b,
+                        in_flight: AtomicUsize::new(0),
+                        snapshot: std::sync::Mutex::default(),
+                    })
+                })
+                .collect(),
+        );
+        let state = AppState {
+            hub: None,
+            client: Client::new(),
+            backends,
+        };
+        health::refresh(&state, &Client::new()).await;
+
+        let text_with_schemas = json!({
+            "model": "chat-only",
+            "messages": [{"role": "user", "content": "describe tool arguments"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "render_card",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "image": {"type": "string"},
+                            "images": {"type": "array"},
+                            "image_url": {"type": "string"}
+                        }
+                    }
+                }
+            }],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "card",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "image_url": {"type": "string"},
+                            "type": {"const": "image"}
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!has_image(&text_with_schemas));
+
+        let response = chat_completions(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(text_with_schemas),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().await.len(), 1);
+
+        let image_request = json!({
+            "model": "chat-only",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ]
+            }]
+        });
+        assert!(has_image(&image_request));
+        assert!(has_image(&json!({
+            "messages": [{"role": "user", "content": "describe", "images": ["AA=="]}]
+        })));
+        assert!(!has_image(&json!({
+            "messages": [{"role": "user", "content": "describe", "images": []}]
+        })));
+
+        let rejected = chat_completions(State(state), HeaderMap::new(), Json(image_request)).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
         assert_eq!(requests.lock().await.len(), 1);
     }
 }

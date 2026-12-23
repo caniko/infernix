@@ -767,3 +767,208 @@ async fn pre_claim_registered_and_admission_denied_complete_workers_back_off_unt
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn abandoned_staging_objects_are_reclaimed_while_active_and_undelivered_attempts_survive() {
+    let cluster = TestCluster::start();
+    let db = fresh_database(&cluster).await.unwrap();
+    let s3 = Server::start(cluster.root()).await;
+    let st = storage(cluster.root(), &s3);
+    let profile = Profile {
+        name: "edit".into(),
+        workload: "vagrant".into(),
+        queue: "gpu".into(),
+        vendor: "gpu-amd".into(),
+        min_vram_mib: 8192,
+        region: "eu".into(),
+        image: format!("edit@sha256:{}", "a".repeat(64)),
+        manifest_digest: "b".repeat(64),
+        config_map: "edit".into(),
+        config_sha256: "d".repeat(64),
+        max_workers: 2,
+        max_attempts: 3,
+        weight_storage_gib: 10,
+        deadline_seconds: 900,
+    };
+    let reqs = profile.requirements();
+    let workload = profile.workload.clone();
+    let queue = profile.queue.clone();
+    let g = Gateway {
+        db: db.clone(),
+        staging: s3.source("staging"),
+        profiles: vec![profile],
+        principals: Vec::new(),
+        storage: st,
+    };
+    let worker = WorkerProfile {
+        id: WorkerId::new("worker-cleanup").unwrap(),
+        boot_id: Uuid::new_v4().to_string(),
+        capabilities: reqs.clone(),
+        concurrency: 4,
+        drained: false,
+    };
+    db.register_worker(&worker).await.unwrap();
+    let pairs = vec![(workload.clone(), queue.clone())];
+    let caps: Vec<String> = worker.capabilities.iter().cloned().collect();
+
+    let enqueue_job = |seed: u64| {
+        let id = JobId::new(Uuid::new_v4().to_string()).unwrap();
+        infernix_workload::JobSpec {
+            id,
+            workload: workload.clone(),
+            queue: queue.clone(),
+            input_fingerprint: infernix_workload::InputFingerprint::new(format!("fp-{seed:064x}"))
+                .unwrap(),
+            payload: json!({"seed": seed}),
+            priority: 0,
+            requirements: reqs.clone(),
+            max_attempts: 3,
+        }
+    };
+
+    // 1. Cancelled job with staged attempt 1 -> abandoned.
+    let cancelled_spec = enqueue_job(1);
+    let cancelled_id = cancelled_spec.id.clone();
+    db.enqueue(&cancelled_spec).await.unwrap();
+    let cancelled_claim = db
+        .claim(
+            &worker.id,
+            &worker.boot_id,
+            &caps,
+            &pairs,
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    db.cancel(&cancelled_id).await.unwrap();
+    assert!(db.confirm_cancelled(&cancelled_claim.lease).await.unwrap());
+
+    // 2. Active leased job on attempt 2 with stale attempt 1 + in-flight attempt 2.
+    let leased_spec = enqueue_job(2);
+    let leased_id = leased_spec.id.clone();
+    db.enqueue(&leased_spec).await.unwrap();
+    let leased_a1 = db
+        .claim(
+            &worker.id,
+            &worker.boot_id,
+            &caps,
+            &pairs,
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    db.fail(&leased_a1.lease, "retry").await.unwrap();
+    let leased_a2 = db
+        .claim(
+            &worker.id,
+            &worker.boot_id,
+            &caps,
+            &pairs,
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leased_a2.lease.attempt, 2);
+
+    // 3. Succeeded undelivered job on attempt 2 with stale attempt 1 + winning attempt 2.
+    let succeeded_spec = enqueue_job(3);
+    let succeeded_id = succeeded_spec.id.clone();
+    db.enqueue(&succeeded_spec).await.unwrap();
+    let succ_a1 = db
+        .claim(
+            &worker.id,
+            &worker.boot_id,
+            &caps,
+            &pairs,
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    db.fail(&succ_a1.lease, "retry").await.unwrap();
+    let succ_a2 = db
+        .claim(
+            &worker.id,
+            &worker.boot_id,
+            &caps,
+            &pairs,
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(succ_a2.lease.attempt, 2);
+    assert!(
+        db.complete(&succ_a2.lease, &json!({"ok": true}))
+            .await
+            .unwrap()
+    );
+
+    // 4. Orphan object for a nonexistent job.
+    let orphan_id = JobId::new(Uuid::new_v4().to_string()).unwrap();
+
+    let put = |id: &JobId, attempt: u32, src: &str| {
+        let k = format!("/staging/{}/{attempt}/{src}", id.as_str());
+        s3.objects
+            .lock()
+            .unwrap()
+            .data
+            .insert(k.clone(), b"blob".as_slice().into());
+        k
+    };
+    let k_cancelled = put(&cancelled_id, 1, "output");
+    let k_leased_stale = put(&leased_id, 1, "output");
+    let k_leased_live = put(&leased_id, 2, "output");
+    let k_succ_stale = put(&succeeded_id, 1, "output");
+    let k_succ_live = put(&succeeded_id, 2, "output");
+    let k_orphan = put(&orphan_id, 1, "output");
+
+    let deleted = cleanup_abandoned_staging(&g).await.unwrap();
+    assert_eq!(deleted, 4);
+    {
+        let data = &s3.objects.lock().unwrap().data;
+        assert!(!data.contains_key(&k_cancelled));
+        assert!(!data.contains_key(&k_leased_stale));
+        assert!(!data.contains_key(&k_succ_stale));
+        assert!(!data.contains_key(&k_orphan));
+        assert!(data.contains_key(&k_leased_live));
+        assert!(data.contains_key(&k_succ_live));
+    }
+
+    // 5. Worker-side `cleanup_attempt` removes uploaded objects and tolerates 404 on unuploaded ones.
+    let worker_store = WorkerStore {
+        inputs: s3.source("inputs"),
+        staging: s3.source("staging"),
+        input_root: cluster.root().join("in"),
+    };
+    let k_worker_partial = put(&leased_id, 2, "frame");
+    let artifacts = vec![
+        result::ValidatedArtifact {
+            source: "frame".into(),
+            path: cluster.root().join("frame"),
+            size: 4,
+            sha256: result::sha256_bytes(b"blob"),
+            mime: "application/octet-stream".into(),
+        },
+        result::ValidatedArtifact {
+            source: "never_uploaded".into(),
+            path: cluster.root().join("never_uploaded"),
+            size: 4,
+            sha256: result::sha256_bytes(b"blob"),
+            mime: "application/octet-stream".into(),
+        },
+    ];
+    worker_store
+        .cleanup_attempt(&leased_id, 2, &artifacts)
+        .await;
+    assert!(
+        !s3.objects
+            .lock()
+            .unwrap()
+            .data
+            .contains_key(&k_worker_partial)
+    );
+}

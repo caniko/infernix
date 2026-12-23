@@ -212,10 +212,13 @@ impl Location {
             fs::remove_dir_all(&staging).await?;
         }
         fs::create_dir(&staging).await?;
+        let mut nested_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut buf = Vec::new();
         for pin in &m.files {
             let dest = staging.join(&pin.file);
-            fs::create_dir_all(dest.parent().context("missing weight directory")?).await?;
+            let parent = dest.parent().context("missing weight directory")?;
+            fs::create_dir_all(parent).await?;
+            collect_nested_dirs(&staging, parent, &mut nested_dirs);
             let mut out = File::create_new(&dest).await?;
             match &source {
                 Source::ObjectStore { .. } => {
@@ -263,11 +266,38 @@ impl Location {
         marker.write_all(&bytes).await?;
         marker.flush().await?;
         marker.sync_all().await?;
+        for dir in sorted_dirs_bottom_up(&nested_dirs) {
+            File::open(&dir).await?.sync_all().await?;
+        }
         File::open(&staging).await?.sync_all().await?;
         fs::rename(staging, &target).await?;
         File::open(&self.root).await?.sync_all().await?;
         Ok(())
     }
+}
+
+fn collect_nested_dirs(staging: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    let mut cursor = dir;
+    while cursor != staging {
+        if !out.insert(cursor.to_path_buf()) {
+            break;
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+}
+
+fn sorted_dirs_bottom_up(dirs: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let mut ordered: Vec<PathBuf> = dirs.iter().cloned().collect();
+    ordered.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    ordered
 }
 pub enum Source {
     ObjectStore {
@@ -547,5 +577,72 @@ mod tests {
         };
         let bytes2 = serde_json::to_vec(&json!({"digest":d2,"manifest":blank_quant})).unwrap();
         assert!(loc2.parse(&bytes2).is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_weight_dirs_are_collected_and_ordered_bottom_up() {
+        let staging = Path::new("/tmp/staging-root");
+        let mut dirs = BTreeSet::new();
+        collect_nested_dirs(
+            staging,
+            Path::new("/tmp/staging-root/tokenizer/sub"),
+            &mut dirs,
+        );
+        collect_nested_dirs(staging, Path::new("/tmp/staging-root/weights"), &mut dirs);
+        collect_nested_dirs(staging, staging, &mut dirs);
+        assert_eq!(
+            sorted_dirs_bottom_up(&dirs),
+            vec![
+                PathBuf::from("/tmp/staging-root/tokenizer/sub"),
+                PathBuf::from("/tmp/staging-root/tokenizer"),
+                PathBuf::from("/tmp/staging-root/weights"),
+            ]
+        );
+
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let rev = "c".repeat(40);
+        let mirror = root.join("mirror");
+        let files = mirror.join("owner/model").join(&rev);
+        fs::create_dir_all(files.join("tokenizer/sub"))
+            .await
+            .unwrap();
+        fs::write(files.join("tokenizer/sub/vocab.json"), b"{\"ok\":true}")
+            .await
+            .unwrap();
+        let sha = result::sha256_bytes(b"{\"ok\":true}");
+        let manifest = json!({
+            "files": [{
+                "file": "tokenizer/sub/vocab.json",
+                "repo": "owner/model",
+                "rev": rev,
+                "size_bytes": 11,
+                "sha256": sha
+            }],
+            "required_files": ["tokenizer/sub/vocab.json"],
+            "license_accepted": true,
+            "allowed_regions": ["eu"],
+            "backend_image_digest": format!("sha256:{}", "a".repeat(64)),
+            "ctx_size": 32,
+            "vram_mib": 0,
+            "quantization": "q4"
+        });
+        let mut canon = manifest.clone();
+        canon.sort_all_objects();
+        let digest = result::sha256_bytes(&serde_json::to_vec(&canon).unwrap());
+        let config = root.join("config.json");
+        fs::write(
+            &config,
+            json!({"digest": digest, "manifest": manifest}).to_string(),
+        )
+        .await
+        .unwrap();
+        let loc = Location {
+            root: root.join("installed"),
+            digest: digest.clone(),
+            region: "eu".into(),
+        };
+        loc.install(&config, Source::Mirror(mirror)).await.unwrap();
+        loc.verify(&config).await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
     }
 }

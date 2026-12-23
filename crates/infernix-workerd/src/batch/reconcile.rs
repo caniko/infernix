@@ -345,7 +345,77 @@ async fn deliveries(g: &Gateway) -> Result<()> {
                 warn!(%error,job=id.as_str(),"retained delivery pending");
             }
         }
+        if let Err(error) = cleanup_abandoned_staging(g).await {
+            warn!(%error, "abandoned staging cleanup pending");
+        }
     }
+}
+
+fn parse_staging_object_key(key: &str) -> Option<(JobId, u32)> {
+    let mut parts = key.split('/');
+    let id = JobId::new(parts.next()?.to_owned()).ok()?;
+    let attempt = parts.next()?.parse::<u32>().ok()?;
+    let source = parts.next()?;
+    if parts.next().is_some() || !result::valid_source(source) {
+        return None;
+    }
+    Some((id, attempt))
+}
+
+async fn cleanup_abandoned_staging(g: &Gateway) -> Result<usize> {
+    g.db.reap_expired().await?;
+    let keys = g.staging.list_prefix("").await?;
+    let mut by_attempt: BTreeMap<(JobId, u32), Vec<String>> = BTreeMap::new();
+    for key in keys {
+        if let Some(coord) = parse_staging_object_key(&key) {
+            by_attempt.entry(coord).or_default().push(key);
+        }
+    }
+    if by_attempt.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<String> = by_attempt
+        .keys()
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let rows = g
+        .db
+        .raw()
+        .query(
+            "select id,state,attempts,delivered_at is not null from infernix_workload_jobs where id = any($1)",
+            &[&ids],
+        )
+        .await?;
+    let mut jobs: BTreeMap<String, (String, u32, bool)> = BTreeMap::new();
+    for row in rows {
+        let id: String = row.get(0);
+        let state: String = row.get(1);
+        let attempts = row.get::<_, i32>(2).max(0) as u32;
+        let delivered: bool = row.get(3);
+        jobs.insert(id, (state, attempts, delivered));
+    }
+    let mut deleted = 0usize;
+    for ((id, attempt), object_keys) in by_attempt {
+        let abandoned = match jobs.get(id.as_str()) {
+            None => true,
+            Some((state, attempts, delivered)) => match state.as_str() {
+                "failed" | "cancelled" | "pending" => true,
+                "leased" => attempt < *attempts,
+                "succeeded" => attempt != *attempts || *delivered,
+                _ => false,
+            },
+        };
+        if !abandoned {
+            continue;
+        }
+        for key in object_keys {
+            g.staging.delete(&key).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
     let status = g.db.status(id).await?.context("job disappeared")?;

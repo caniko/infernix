@@ -94,8 +94,9 @@ async fn respond(
         .format("%Y%m%d")
         .to_string();
     let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
     let names = "host;x-amz-content-sha256;x-amz-date";
-    let mut canonical = format!("{}\n{path}\n\n", parts.method);
+    let mut canonical = format!("{}\n{path}\n{query}\n", parts.method);
     for name in names.split(';') {
         canonical.push_str(&format!("{name}:{}\n", parts.headers[name].to_str()?));
     }
@@ -126,6 +127,27 @@ async fn respond(
         return Ok(empty(StatusCode::SERVICE_UNAVAILABLE)?);
     }
     match parts.method {
+        Method::GET if query.split('&').any(|pair| pair == "list-type=2") => {
+            let prefix_raw = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("prefix="))
+                .unwrap_or("");
+            let prefix = percent_decode(prefix_raw);
+            let bucket_prefix = format!("{}/", path.trim_end_matches('/'));
+            let full_prefix = format!("{bucket_prefix}{prefix}");
+            let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            for key in state.data.keys() {
+                if let Some(rel) = key.strip_prefix(&bucket_prefix) {
+                    if key.starts_with(&full_prefix) {
+                        xml.push_str("<Contents><Key>");
+                        xml.push_str(rel);
+                        xml.push_str("</Key></Contents>");
+                    }
+                }
+            }
+            xml.push_str("</ListBucketResult>");
+            Ok(Response::new(Body::from(xml)))
+        }
         Method::GET => match state.data.get(path) {
             Some(data) => Ok(Response::new(Body::from(data.clone()))),
             None => Ok(empty(StatusCode::NOT_FOUND)?),
@@ -140,4 +162,24 @@ async fn respond(
         }
         _ => Ok(empty(StatusCode::METHOD_NOT_ALLOWED)?),
     }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

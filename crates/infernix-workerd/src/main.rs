@@ -1984,6 +1984,9 @@ async fn finish_success(
         (Some(validated), Some(store)) => {
             let upload = store.stage(&lease.job_id, lease.attempt, &validated.artifacts);
             if let Err(error) = batch::transfer(client, &config.worker, lease, upload).await {
+                store
+                    .cleanup_attempt(&lease.job_id, lease.attempt, &validated.artifacts)
+                    .await;
                 fail(client, lease, "staging_upload_failed").await?;
                 return Err(error.context("stage batch outputs"));
             }
@@ -2036,6 +2039,11 @@ async fn finish_success(
 
     if !completed {
         // A requested cancellation or expired lease refused completion.
+        if let (Some(validated), Some(store)) = (&validated, &config.worker.cluster) {
+            store
+                .cleanup_attempt(&lease.job_id, lease.attempt, &validated.artifacts)
+                .await;
+        }
         ensure_group_gone(client, config, lease, pid, kill_at, &mut heartbeat).await?;
         if adapter.preempt_requeue && client.confirm_cancelled(lease).await? {
             info!(

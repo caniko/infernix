@@ -145,16 +145,25 @@ impl WorkerStore {
             {
                 // No verdict can reference this attempt. Even the failed PUT
                 // may have reached Garage if its response was lost.
-                for partial in &artifacts[..=i] {
-                    let key = staging_key(id, attempt, &partial.source);
-                    if let Err(err) = self.staging.delete(&key).await {
-                        warn!(%key, %err, "could not remove incomplete staging object");
-                    }
-                }
+                self.cleanup_attempt(id, attempt, &artifacts[..=i]).await;
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    pub async fn cleanup_attempt(
+        &self,
+        id: &JobId,
+        attempt: u32,
+        artifacts: &[result::ValidatedArtifact],
+    ) {
+        for artifact in artifacts {
+            let key = staging_key(id, attempt, &artifact.source);
+            if let Err(err) = self.staging.delete(&key).await {
+                warn!(%key, %err, "could not remove abandoned staging object");
+            }
+        }
     }
 }
 

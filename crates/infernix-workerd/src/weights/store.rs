@@ -96,8 +96,68 @@ fn signature(secret: &str, region: &str, date: &str, canonical: &str) -> String 
     sig.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn sigv4_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
+}
+
+fn parse_list_objects_v2(xml: &str) -> (Vec<String>, Option<String>) {
+    let mut keys = Vec::new();
+    let mut cursor = xml;
+    while let Some(pos) = cursor.find("<Key>") {
+        let after_open = &cursor[pos + "<Key>".len()..];
+        let Some(end) = after_open.find("</Key>") else {
+            break;
+        };
+        keys.push(xml_unescape(&after_open[..end]));
+        cursor = &after_open[end + "</Key>".len()..];
+    }
+    let truncated = extract_xml_tag(xml, "IsTruncated") == Some("true");
+    let next_token = if truncated {
+        extract_xml_tag(xml, "NextContinuationToken").map(xml_unescape)
+    } else {
+        None
+    };
+    (keys, next_token)
+}
+
 impl Source {
     fn request(&self, method: Method, key: &str, sha: &str) -> Result<reqwest::RequestBuilder> {
+        ensure!(path(key), "invalid object key");
+        self.request_path_query(method, Some(key), &[], sha)
+    }
+
+    fn request_path_query(
+        &self,
+        method: Method,
+        key: Option<&str>,
+        query: &[(&str, &str)],
+        sha: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         let Self::ObjectStore {
             client,
             endpoint,
@@ -109,27 +169,44 @@ impl Source {
         else {
             bail!("not an object store")
         };
-        ensure!(path(key) && digest(sha), "invalid object key or digest");
+        ensure!(digest(sha), "invalid object digest");
         let date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let host = endpoint.authority();
-        let uri = format!("/{bucket}/{key}");
+        let uri = match key {
+            Some(key) => format!("/{bucket}/{key}"),
+            None => format!("/{bucket}"),
+        };
+        let mut encoded_query: Vec<(String, String)> = query
+            .iter()
+            .map(|(k, v)| (sigv4_encode(k), sigv4_encode(v)))
+            .collect();
+        encoded_query.sort();
+        let canonical_query = encoded_query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
         let headers = "host;x-amz-content-sha256;x-amz-date";
         let canonical = format!(
-            "{method}\n{uri}\n\nhost:{host}\nx-amz-content-sha256:{sha}\nx-amz-date:{date}\n\n{headers}\n{sha}"
+            "{method}\n{uri}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{sha}\nx-amz-date:{date}\n\n{headers}\n{sha}"
         );
         let sig = signature(secret_key, region, &date, &canonical);
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={access_key}/{}/{region}/s3/aws4_request, SignedHeaders={headers}, Signature={sig}",
             &date[..8]
         );
+        let target = if canonical_query.is_empty() {
+            uri
+        } else {
+            format!("{uri}?{canonical_query}")
+        };
         Ok(client
-            .request(method, endpoint.join(&uri)?)
+            .request(method, endpoint.join(&target)?)
             .header("host", host)
             .header("x-amz-date", date)
             .header("x-amz-content-sha256", sha)
             .header("authorization", auth))
     }
-
     async fn get(&self, key: &str) -> Result<Response> {
         let response = self
             .request(Method::GET, key, &result::sha256_bytes(b""))?
@@ -224,11 +301,43 @@ impl Source {
             .send()
             .await?;
         ensure!(
-            response.status().is_success(),
+            response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND,
             "DELETE {key}: {}",
             response.status()
         );
         Ok(())
+    }
+
+    pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let empty_sha = result::sha256_bytes(b"");
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut query: Vec<(&str, &str)> = vec![("list-type", "2")];
+            if !prefix.is_empty() {
+                query.push(("prefix", prefix));
+            }
+            if let Some(token) = continuation.as_deref() {
+                query.push(("continuation-token", token));
+            }
+            let response = self
+                .request_path_query(Method::GET, None, &query, &empty_sha)?
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "LIST prefix `{prefix}`: {}",
+                response.status()
+            );
+            let body = response.text().await?;
+            let (page, next) = parse_list_objects_v2(&body);
+            keys.extend(page);
+            match next {
+                Some(token) if !token.is_empty() => continuation = Some(token),
+                _ => break,
+            }
+        }
+        Ok(keys)
     }
 }
 

@@ -174,7 +174,8 @@ pub fn start(state: &AppState) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
-    for backend in state.backends.iter().cloned() {
+    for backend in state.backends.iter() {
+        let backend = Arc::clone(backend);
         let state = state.clone();
         let liveness_client = liveness_client.clone();
         let probe_client = probe_client.clone();
@@ -210,6 +211,7 @@ async fn refresh_backend(
     }
     join_all(tasks).await;
 }
+#[cfg(test)]
 pub async fn refresh(state: &AppState, client: &Client) {
     let tasks = state
         .backends

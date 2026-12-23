@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
 use clap::Parser;
-use hyper::{Method, Request, Response, body::Incoming, service::service_fn};
+use hyper::{HeaderMap, Method, Request, Response, Uri, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reqwest::Client;
 use serde::Deserialize;
@@ -175,26 +175,99 @@ async fn bootstrap(secrets: &Path, grants: &Path) -> Result<()> {
     Ok(())
 }
 
+fn valid_query_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_staging_list_v2_query(query: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let mut saw_list_type = false;
+    let mut saw_prefix = false;
+    let mut saw_continuation = false;
+    for part in query.split('&') {
+        let Some((key, value)) = part.split_once('=') else {
+            return false;
+        };
+        match key {
+            "list-type" => {
+                if saw_list_type || value != "2" {
+                    return false;
+                }
+                saw_list_type = true;
+            }
+            "prefix" => {
+                if saw_prefix || !valid_query_value(value) {
+                    return false;
+                }
+                saw_prefix = true;
+            }
+            "continuation-token" => {
+                if saw_continuation || value.is_empty() || !valid_query_value(value) {
+                    return false;
+                }
+                saw_continuation = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_list_type
+}
+
 // Garage's write permission also permits deletes. Expose only the Lane C
-// object operations, never bucket management, multi-delete or copy requests.
-async fn forward(request: Request<Incoming>) -> Result<Response<Body>> {
-    let uri = request.uri();
+// object operations and narrowly scoped staging ListObjectsV2 reconciliation
+// listings, never bucket management, multi-delete or copy requests.
+fn request_allowed(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if uri.authority().is_some()
+        || !uri.path().starts_with('/')
+        || headers.contains_key("x-amz-copy-source")
+    {
+        return false;
+    }
+    if let Some(query) = uri.query() {
+        return method == Method::GET
+            && matches!(uri.path(), "/staging" | "/staging/")
+            && is_staging_list_v2_query(query);
+    }
     let allowed = matches!(
-        (request.method(), uri.path().split('/').nth(1)),
+        (method, uri.path().split('/').nth(1)),
         (&Method::GET, Some("weights" | "staging" | "inputs"))
             | (&Method::PUT, Some("weights" | "staging"))
             | (&Method::DELETE, Some("staging"))
     );
-    if !allowed
-        || uri.authority().is_some()
-        || uri.query().is_some()
-        || request.headers().contains_key("x-amz-copy-source")
-        || !uri.path().split('/').nth(2).is_some_and(|s| !s.is_empty())
-    {
+    allowed && uri.path().split('/').nth(2).is_some_and(|s| !s.is_empty())
+}
+
+async fn forward(request: Request<Incoming>) -> Result<Response<Body>> {
+    forward_to(request, "127.0.0.1:3902").await
+}
+
+async fn forward_to(request: Request<Incoming>, upstream: &str) -> Result<Response<Body>> {
+    if !request_allowed(request.method(), request.uri(), request.headers()) {
         return Ok(Response::builder().status(403).body(Body::empty())?);
     }
     // Keep the original signed Host and request target, never route by them.
-    let socket = TcpStream::connect("127.0.0.1:3902").await?;
+    let socket = TcpStream::connect(upstream).await?;
     let (mut client, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
     tokio::spawn(connection);
@@ -232,5 +305,179 @@ async fn serve(tls: &Path) -> Result<()> {
                 eprintln!("Garage TLS connection: {e}");
             }
         });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn allowed(method: Method, target: &str) -> bool {
+        let uri: Uri = target.parse().expect("valid test uri");
+        request_allowed(&method, &uri, &HeaderMap::new())
+    }
+
+    #[test]
+    fn staging_list_v2_requests_are_narrowly_permitted() {
+        assert!(allowed(Method::GET, "/staging?list-type=2"));
+        assert!(allowed(Method::GET, "/staging/?list-type=2"));
+        assert!(allowed(
+            Method::GET,
+            "/staging?list-type=2&prefix=job-1%2F1%2F"
+        ));
+        assert!(allowed(
+            Method::GET,
+            "/staging?continuation-token=tok%2B1%3D&list-type=2"
+        ));
+        assert!(allowed(
+            Method::GET,
+            "/staging?continuation-token=tok%2F2%3D&list-type=2&prefix=job-1%2F"
+        ));
+        assert!(allowed(Method::GET, "/staging/job-1/1/out.bin"));
+        assert!(allowed(Method::PUT, "/staging/job-1/1/out.bin"));
+        assert!(allowed(Method::DELETE, "/staging/job-1/1/out.bin"));
+        assert!(allowed(Method::GET, "/weights/model/file.safetensors"));
+        assert!(allowed(Method::PUT, "/weights/model/file.safetensors"));
+        assert!(allowed(Method::GET, "/inputs/job-1/input.bin"));
+
+        // Bucket-level operations outside staging ListObjectsV2 remain forbidden.
+        assert!(!allowed(Method::GET, "/staging"));
+        assert!(!allowed(Method::GET, "/staging/"));
+        assert!(!allowed(Method::GET, "/weights?list-type=2"));
+        assert!(!allowed(Method::GET, "/inputs?list-type=2"));
+        assert!(!allowed(Method::GET, "/other?list-type=2"));
+        assert!(!allowed(Method::POST, "/staging?list-type=2"));
+        assert!(!allowed(Method::POST, "/staging?delete"));
+        assert!(!allowed(Method::DELETE, "/staging?list-type=2"));
+        assert!(!allowed(Method::PUT, "/staging?list-type=2"));
+        assert!(!allowed(Method::GET, "/staging/key?list-type=2"));
+        assert!(!allowed(Method::GET, "/staging?list-type=1"));
+        assert!(!allowed(Method::GET, "/staging?prefix=job-1%2F"));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&acl"));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&acl=1"));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&uploads="));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&list-type=2"));
+        assert!(!allowed(
+            Method::GET,
+            "/staging?list-type=2&continuation-token="
+        ));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&prefix=bad%ZZ"));
+        assert!(!allowed(Method::GET, "/staging?list-type=2&"));
+        assert!(!allowed(
+            Method::GET,
+            "http://example.invalid/staging?list-type=2"
+        ));
+        assert!(!allowed(Method::DELETE, "/weights/model/file.safetensors"));
+        assert!(!allowed(Method::PUT, "/inputs/job-1/input.bin"));
+        assert!(!allowed(Method::DELETE, "/inputs/job-1/input.bin"));
+
+        let mut copy_headers = HeaderMap::new();
+        copy_headers.insert("x-amz-copy-source", "staging/a".parse().unwrap());
+        let uri: Uri = "/staging?list-type=2".parse().unwrap();
+        assert!(!request_allowed(&Method::GET, &uri, &copy_headers));
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_preserves_staging_list_v2_and_blocks_other_bucket_queries() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap().to_string();
+        let seen_server = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let seen_conn = seen_server.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let seen_req = seen_conn.clone();
+                        async move {
+                            seen_req.lock().unwrap().push(format!(
+                                "{} {}",
+                                req.method(),
+                                req.uri()
+                            ));
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(200)
+                                    .body(Body::from("<ListBucketResult></ListBucketResult>"))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let upstream = upstream_addr.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let upstream = upstream.clone();
+                        async move { forward_to(req, &upstream).await }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{proxy_addr}");
+
+        let list_first = client
+            .get(format!("{base}/staging?list-type=2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_first.status(), 200);
+
+        let list_page = client
+            .get(format!(
+                "{base}/staging?continuation-token=tok%2B1%3D&list-type=2&prefix=job-1%2F"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_page.status(), 200);
+
+        let blocked_weights = client
+            .get(format!("{base}/weights?list-type=2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_weights.status(), 403);
+
+        let blocked_multi_delete = client
+            .post(format!("{base}/staging?delete"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_multi_delete.status(), 403);
+
+        let blocked_v1 = client.get(format!("{base}/staging")).send().await.unwrap();
+        assert_eq!(blocked_v1.status(), 403);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /staging?list-type=2".to_string(),
+                "GET /staging?continuation-token=tok%2B1%3D&list-type=2&prefix=job-1%2F"
+                    .to_string(),
+            ]
+        );
     }
 }

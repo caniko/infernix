@@ -989,4 +989,96 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(requests.lock().await.is_empty());
     }
+
+    #[tokio::test]
+    async fn nix_generated_vision_config_accepts_image_chat_requests() {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"qwen3-vl-8b"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().await.push(body);
+                        Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+        let toml_cfg = format!(
+            r#"
+request_timeout_secs = 30
+
+[listen]
+host = "127.0.0.1"
+port = 8014
+
+[[backends]]
+id = "atlas"
+base_url = "{base_url}"
+health_url = "{base_url}/healthz"
+priority = 30
+weight = 1
+max_in_flight = 1
+
+[[backends.models]]
+id = "qwen3-vl-8b"
+name = "qwen3-vl-8b"
+aliases = ["vlm"]
+capabilities = ["chat", "vision"]
+supports_vision_input = true
+pinned_projector_sha256 = "{}"
+"#,
+            "a".repeat(64)
+        );
+        let cfg: Config = toml::from_str(&toml_cfg).expect("parse generated TOML");
+        control::validate(&cfg).expect("validate generated TOML");
+        let backends: Arc<Vec<_>> = Arc::new(
+            cfg.backends
+                .into_iter()
+                .map(|b| {
+                    Arc::new(Backend {
+                        cfg: b,
+                        in_flight: AtomicUsize::new(0),
+                        snapshot: std::sync::Mutex::default(),
+                    })
+                })
+                .collect(),
+        );
+        let state = AppState {
+            hub: None,
+            client: Client::new(),
+            backends,
+        };
+        health::refresh(&state, &Client::new()).await;
+
+        let response = chat_completions(
+            State(state),
+            HeaderMap::new(),
+            Json(json!({
+                "model": "qwen3-vl-8b",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().await.len(), 1);
+    }
 }

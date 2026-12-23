@@ -439,7 +439,8 @@
                 dependsOn services.infernix-workerd migrate
                 && dependsOn services.infernix-workload-migrate databaseEnv
                 && builtins.elem "d /var/lib/animation-models 0710 infernix-worker infernix-image-handoff -" animationWorkerSample.systemd.tmpfiles.rules
-                && builtins.elem "d /var/lib/animation-models/.venvs 0710 infernix-worker infernix-image-handoff -" animationWorkerSample.systemd.tmpfiles.rules;
+                && builtins.elem "d /var/lib/animation-models/.venvs 0710 infernix-worker infernix-image-handoff -" animationWorkerSample.systemd.tmpfiles.rules
+                && builtins.elem "d /run/infernix-workload-db-proxy 0750 infernix-worker infernix-worker -" animationWorkerSample.systemd.tmpfiles.rules;
               workloadFabricSample = nixpkgs.lib.nixosSystem {
                 inherit system;
                 modules = [
@@ -551,7 +552,9 @@
                         priority = 30;
                         models.qwen3-vl-8b = {
                           name = "qwen3-vl-8b";
-                          capabilities = ["chat"];
+                          capabilities = ["chat" "vision"];
+                          supportsVisionInput = true;
+                          pinnedProjectorSha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
                         };
                       };
                       loadBalancer = {
@@ -912,7 +915,9 @@
                     ctxSize = 4096;
                     ttl = 300;
                     aliases = ["qwen3-vl" "vlm"];
-                    capabilities = ["chat"];
+                    capabilities = ["chat" "vision"];
+                    supportsVisionInput = true;
+                    pinnedProjectorSha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
                     extraFiles = [
                       {
                         repo = "Qwen/Qwen3-VL-8B-Instruct-GGUF";
@@ -1094,10 +1099,11 @@
               };
               colibriBadAssertions = cfg: cfg.config.services.infernix.colibri.evalChecks;
             in {
-              optional-engine-dependencies = assert !(self.inputs ? colibri);
-              assert !(self.packages.${system} ? colibri-hip) && !(self.packages.${system} ? colibri-cuda);
-              assert builtins.all (node: (node.locked.repo or "") != "colibri") (builtins.attrValues (builtins.fromJSON (builtins.readFile ./flake.lock)).nodes);
-                pkgs.runCommand "infernix-optional-engine-dependencies" {} ''touch "$out"'';
+              optional-engine-dependencies =
+                assert !(self.inputs ? colibri);
+                assert !(self.packages.${system} ? colibri-hip) && !(self.packages.${system} ? colibri-cuda);
+                assert builtins.all (node: (node.locked.repo or "") != "colibri") (builtins.attrValues (builtins.fromJSON (builtins.readFile ./flake.lock)).nodes);
+                  pkgs.runCommand "infernix-optional-engine-dependencies" {} ''touch "$out"'';
 
               nvidia-gpu-systemd-overrides = pkgs.runCommand "infernix-nvidia-gpu-systemd-overrides-check" {} ''
                 test "${nvidiaGpuOverrides.ProcSubset.content}" = all
@@ -1184,20 +1190,28 @@
 
               # The router must refuse what it cannot serve instead of answering from
               # another vendor. Rejections happen before any upstream call or key lookup.
-              cloud-router = assert cloudRouterSample.config.services.infernix.fleet.nodes.atlas.address == "192.0.2.88";
-              assert cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
-              assert fleetLegacyLanIpSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
-                pkgs.runCommand "infernix-cloud-router-check" {nativeBuildInputs = [pkgs.curl];} ''
-                  ${cloudRouterSample.config.systemd.services.infernix-cloud-router.serviceConfig.ExecStart} &
-                  for _ in $(seq 50); do curl -fsS http://127.0.0.1:2099/health >/dev/null 2>&1 && break; sleep 0.2; done
-                  code() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:2099$1"; }
-                  test "$(code /v1/chat/completions '{"model":"claude-sonnet-5-5"}')" = 400
-                  test "$(code /v1/messages '{"model":"deepseek-v4-flash"}')" = 400
-                  # A routed model passes routing and stops only at its missing key.
-                  test "$(code /v1/chat/completions '{"model":"deepseek-v4-flash"}')" = 500
-                  kill %1
-                  touch "$out"
-                '';
+              cloud-router =
+                assert cloudRouterSample.config.services.infernix.fleet.nodes.atlas.address == "192.0.2.88";
+                assert cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
+                assert cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.models.qwen3-vl-8b.supportsVisionInput;
+                assert cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.models.qwen3-vl-8b.pinnedProjectorSha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                assert builtins.elem "vision" cloudRouterSample.config.services.infernix.loadBalancer.backends.atlas.models.qwen3-vl-8b.capabilities;
+                assert fleetLegacyLanIpSample.config.services.infernix.loadBalancer.backends.atlas.baseUrl == "http://192.0.2.88:8013";
+                  pkgs.runCommand "infernix-cloud-router-check" {nativeBuildInputs = [pkgs.curl];} ''
+                    lb_cfg=${nixpkgs.lib.escapeShellArg (builtins.elemAt (nixpkgs.lib.splitString " --config " cloudRouterSample.config.systemd.services.infernix-lb.serviceConfig.ExecStart) 1)}
+                    grep -Fq 'supports_vision_input = true' "$lb_cfg"
+                    grep -Fq 'pinned_projector_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$lb_cfg"
+                    grep -Fq '"vision"' "$lb_cfg"
+                    ${cloudRouterSample.config.systemd.services.infernix-cloud-router.serviceConfig.ExecStart} &
+                    for _ in $(seq 50); do curl -fsS http://127.0.0.1:2099/health >/dev/null 2>&1 && break; sleep 0.2; done
+                    code() { curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:2099$1"; }
+                    test "$(code /v1/chat/completions '{"model":"claude-sonnet-5-5"}')" = 400
+                    test "$(code /v1/messages '{"model":"deepseek-v4-flash"}')" = 400
+                    # A routed model passes routing and stops only at its missing key.
+                    test "$(code /v1/chat/completions '{"model":"deepseek-v4-flash"}')" = 500
+                    kill %1
+                    touch "$out"
+                  '';
 
               visual-rubric-home = pkgs.runCommand "infernix-visual-rubric-home-check" {} ''
                 grep -Fq 'mode = "direct"' ${visualRubricDirectConfig}
@@ -1535,6 +1549,9 @@
                 test "${builtins.elemAt renderedLlamaSwapModels.qwen3-vl-8b.extraArgs 0}" = "--mmproj /models/mmproj.gguf"
                 test "${renderedFleetModels.qwen3-vl-8b.name}" = "qwen3-vl-8b"
                 test "${builtins.elemAt renderedFleetModels.qwen3-vl-8b.capabilities 0}" = "chat"
+                test "${builtins.elemAt renderedFleetModels.qwen3-vl-8b.capabilities 1}" = "vision"
+                test "${nixpkgs.lib.boolToString renderedFleetModels.qwen3-vl-8b.supportsVisionInput}" = "true"
+                test "${renderedFleetModels.qwen3-vl-8b.pinnedProjectorSha256}" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 test "${renderedHmModels.vlm.name}" = "qwen3-vl-8b"
                 test "${toString renderedHmModels.vlm.ctxSize}" = "4096"
                 touch "$out"

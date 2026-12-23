@@ -22,9 +22,45 @@
       };
 
       capabilities = mkOption {
-        type = types.listOf (types.enum ["chat" "embeddings" "rerank"]);
+        type = types.listOf (types.enum ["chat" "vision" "embeddings" "rerank"]);
         default = [];
         description = "OpenAI API capabilities this backend model can serve.";
+      };
+
+      revision = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional model revision pinned for this backend model.";
+      };
+
+      quantization = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional quantization tag pinned for this backend model.";
+      };
+
+      supportsVisionInput = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether this backend model is qualified to serve multimodal image inputs.";
+      };
+
+      pinnedProjectorSha256 = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Pinned 64-hex SHA-256 digest of the multimodal projector required for vision requests.";
+      };
+
+      embeddingDimensions = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Optional fixed output vector dimensionality for embedding models.";
+      };
+
+      rerankSupported = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether this backend model explicitly supports rerank requests.";
       };
     };
   };
@@ -82,10 +118,29 @@
         inherit (backend) priority weight;
         max_in_flight = backend.maxInFlight;
         models =
-          lib.mapAttrsToList (modelId: model: {
-            id = modelId;
-            inherit (model) name aliases capabilities;
-          })
+          lib.mapAttrsToList (modelId: model:
+            {
+              id = modelId;
+              inherit (model) name aliases capabilities;
+            }
+            // lib.optionalAttrs (model.revision != null) {
+              inherit (model) revision;
+            }
+            // lib.optionalAttrs (model.quantization != null) {
+              inherit (model) quantization;
+            }
+            // lib.optionalAttrs model.supportsVisionInput {
+              supports_vision_input = true;
+            }
+            // lib.optionalAttrs (model.pinnedProjectorSha256 != null) {
+              pinned_projector_sha256 = model.pinnedProjectorSha256;
+            }
+            // lib.optionalAttrs (model.embeddingDimensions != null) {
+              embedding_dimensions = model.embeddingDimensions;
+            }
+            // lib.optionalAttrs model.rerankSupported {
+              rerank_supported = true;
+            })
           backend.models;
       })
       cfg.backends;
@@ -134,6 +189,24 @@ in {
   };
 
   config = mkIf cfg.enable {
+    assertions = lib.concatLists (
+      lib.mapAttrsToList (
+        backendId: backend:
+          lib.mapAttrsToList (modelId: model: {
+            assertion =
+              !(builtins.elem "vision" model.capabilities)
+              || (
+                model.supportsVisionInput
+                && model.pinnedProjectorSha256 != null
+                && builtins.match "[0-9a-fA-F]{64}" model.pinnedProjectorSha256 != null
+              );
+            message = "services.infernix.loadBalancer.backends.${backendId}.models.${modelId} declares capability \"vision\" without supportsVisionInput = true and a 64-hex pinnedProjectorSha256.";
+          })
+          backend.models
+      )
+      cfg.backends
+    );
+
     systemd.services.infernix-lb = {
       description = "Infernix OpenAI-compatible GPU load balancer";
       after = ["network-online.target"];

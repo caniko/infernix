@@ -1100,6 +1100,7 @@ CREATE TABLE IF NOT EXISTS infernix_workload_workers (
     capabilities TEXT[] NOT NULL DEFAULT '{}',
     concurrency INTEGER NOT NULL CHECK (concurrency > 0),
     drained BOOLEAN NOT NULL DEFAULT FALSE,
+    claimed_jobs BIGINT NOT NULL DEFAULT 0 CHECK (claimed_jobs >= 0),
     last_heartbeat TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (id, boot_id)
 );
@@ -1118,6 +1119,8 @@ ALTER TABLE infernix_workload_jobs
     ADD COLUMN IF NOT EXISTS busy_releases INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE infernix_workload_jobs
     ADD COLUMN IF NOT EXISTS require_settlement BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE infernix_workload_workers
+    ADD COLUMN IF NOT EXISTS claimed_jobs BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS infernix_workload_jobs_delivery_idx
     ON infernix_workload_jobs (lease_owner)
     WHERE state = 'succeeded' AND delivered_at IS NULL;
@@ -1267,19 +1270,30 @@ candidate AS (
        )
      ORDER BY priority DESC, created_at ASC, id ASC
      FOR UPDATE SKIP LOCKED
-     LIMIT 1
+    LIMIT 1
+),
+claimed AS (
+    UPDATE infernix_workload_jobs AS job
+       SET state = 'leased',
+           attempts = attempts + 1,
+           lease_owner = $1,
+           lease_boot_id = $2,
+           lease_token = $4,
+           lease_expires_at = $5,
+           updated_at = now()
+      FROM candidate
+     WHERE job.id = candidate.id
+    RETURNING job.*
+),
+record_claim AS (
+    UPDATE infernix_workload_workers
+       SET claimed_jobs = claimed_jobs + 1,
+           last_heartbeat = now()
+     WHERE id = $1
+       AND boot_id = $2
+       AND EXISTS (SELECT 1 FROM claimed)
 )
-UPDATE infernix_workload_jobs AS job
-   SET state = 'leased',
-       attempts = attempts + 1,
-       lease_owner = $1,
-       lease_boot_id = $2,
-       lease_token = $4,
-       lease_expires_at = $5,
-       updated_at = now()
-  FROM candidate
- WHERE job.id = candidate.id
-RETURNING job.*;
+SELECT * FROM claimed;
 "#;
 
     /// Heartbeats are fenced by worker, boot, and lease token. The cancel flag
@@ -1752,6 +1766,7 @@ mod tests {
             "delivered_at",
             "not_before",
             "busy_releases",
+            "claimed_jobs",
         ] {
             assert!(
                 sql::MIGRATIONS.contains(&format!("ADD COLUMN IF NOT EXISTS {column}")),
@@ -1759,6 +1774,7 @@ mod tests {
             );
             assert!(sql::SCHEMA.contains(column));
         }
+        assert!(sql::CLAIM.contains("claimed_jobs = claimed_jobs + 1"));
         assert!(sql::CLAIM.contains("not_before IS NULL OR not_before <= now()"));
         assert!(sql::CLAIM.contains("cancel_requested_at IS NULL"));
         assert!(sql::HEARTBEAT.contains("RETURNING cancel_requested_at"));

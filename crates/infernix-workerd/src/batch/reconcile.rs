@@ -90,6 +90,7 @@ async fn reaper(db: &WorkloadClient) -> Result<()> {
 struct PreClaimBackoff {
     consecutive_failures: u32,
     next_launch_at: Option<tokio::time::Instant>,
+    claimed_workers: BTreeSet<String>,
 }
 
 async fn schedule(g: &Gateway, api: &Api) -> Result<()> {
@@ -155,8 +156,17 @@ async fn sync(
     profile: &Profile,
     backoff: &mut PreClaimBackoff,
 ) -> Result<()> {
+    let due: i64 = g.db.raw().query_one(
+        "select count(*) from infernix_workload_jobs where workload=$1 and queue=$2 and requirements=$3
+         and state='pending' and cancel_requested_at is null and attempts<max_attempts
+         and (not_before is null or not_before<=now())",
+        &[&profile.workload, &profile.queue, &profile.requirements().into_iter().collect::<Vec<_>>()],
+    ).await?.get(0);
     let mut live = 0;
     let mut starting = 0;
+    let mut active_jobs = BTreeSet::new();
+    let mut newly_claimed = false;
+    let mut pre_claim_stalls: Vec<(String, &'static str)> = Vec::new();
     for job in api.list(&profile.name).await? {
         let name = job["metadata"]["name"]
             .as_str()
@@ -182,33 +192,27 @@ async fn sync(
                 )
                 .await?
                 .is_some();
-        if occupied || complete_cond {
-            backoff.consecutive_failures = 0;
-            backoff.next_launch_at = None;
+        let claimed = occupied
+            || g.db
+                .raw()
+                .query_opt(
+                    "select 1 from infernix_workload_workers where id=$1 and claimed_jobs>0
+             union all
+             select 1 from infernix_workload_jobs where lease_owner=$1
+             limit 1",
+                    &[&name],
+                )
+                .await?
+                .is_some();
+        if claimed && backoff.claimed_workers.insert(name.to_owned()) {
+            newly_claimed = true;
         }
         if terminal {
             if !occupied && job["metadata"]["deletionTimestamp"].is_null() {
-                let registered =
-                    g.db.raw()
-                        .query_opt(
-                            "select 1 from infernix_workload_workers where id=$1 limit 1",
-                            &[&name],
-                        )
-                        .await?
-                        .is_some();
-                if failed_cond && !registered {
-                    backoff.consecutive_failures = backoff.consecutive_failures.saturating_add(1);
-                    let delay = StdDuration::from_secs(
-                        (5u64 << backoff.consecutive_failures.min(6).saturating_sub(1)).min(300),
-                    );
-                    backoff.next_launch_at = Some(tokio::time::Instant::now() + delay);
-                    warn!(
-                        profile = profile.name,
-                        job = name,
-                        consecutive_failures = backoff.consecutive_failures,
-                        backoff_secs = delay.as_secs(),
-                        "batch worker failed before claiming work; backing off next launch"
-                    );
+                if !claimed && failed_cond {
+                    pre_claim_stalls.push((name.to_owned(), "failed"));
+                } else if !claimed && complete_cond && due > 0 {
+                    pre_claim_stalls.push((name.to_owned(), "completed"));
                 }
                 api.remove(
                     name,
@@ -221,20 +225,38 @@ async fn sync(
                         &[&name],
                     )
                     .await?;
+            } else {
+                active_jobs.insert(name.to_owned());
             }
         } else {
+            active_jobs.insert(name.to_owned());
             live += 1;
             if !occupied {
                 starting += 1;
             }
         }
     }
-    let due: i64 = g.db.raw().query_one(
-        "select count(*) from infernix_workload_jobs where workload=$1 and queue=$2 and requirements=$3
-         and state='pending' and cancel_requested_at is null and attempts<max_attempts
-         and (not_before is null or not_before<=now())",
-        &[&profile.workload, &profile.queue, &profile.requirements().into_iter().collect::<Vec<_>>()],
-    ).await?.get(0);
+    backoff.claimed_workers.retain(|w| active_jobs.contains(w));
+    if !pre_claim_stalls.is_empty() {
+        for (job_name, outcome) in pre_claim_stalls {
+            backoff.consecutive_failures = backoff.consecutive_failures.saturating_add(1);
+            let delay = StdDuration::from_secs(
+                (5u64 << backoff.consecutive_failures.min(6).saturating_sub(1)).min(300),
+            );
+            backoff.next_launch_at = Some(tokio::time::Instant::now() + delay);
+            warn!(
+                profile = profile.name,
+                job = job_name,
+                outcome,
+                consecutive_failures = backoff.consecutive_failures,
+                backoff_secs = delay.as_secs(),
+                "batch worker exited before claiming work; backing off next launch"
+            );
+        }
+    } else if newly_claimed {
+        backoff.consecutive_failures = 0;
+        backoff.next_launch_at = None;
+    }
     let mut count = (due as usize)
         .saturating_sub(starting)
         .min(profile.max_workers.saturating_sub(live));
@@ -251,10 +273,55 @@ async fn sync(
     }
     Ok(())
 }
+async fn create_dir_all_tracking(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    let mut cursor = path;
+    while !fs::try_exists(cursor).await? {
+        created.push(cursor.to_path_buf());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cursor = parent;
+    }
+    fs::create_dir_all(path).await?;
+    Ok(created)
+}
+
+async fn sync_dir(path: &Path, synced: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let dir = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    if synced.insert(dir.to_path_buf()) {
+        File::open(dir).await?.sync_all().await?;
+    }
+    Ok(())
+}
+
+async fn sync_dir_and_ancestors(dir: &Path, created: &[PathBuf]) -> Result<()> {
+    let mut synced = BTreeSet::new();
+    sync_dir(dir, &mut synced).await?;
+    if let Some(parent) = dir.parent() {
+        sync_dir(parent, &mut synced).await?;
+    }
+    for created_dir in created {
+        sync_dir(created_dir, &mut synced).await?;
+        if let Some(parent) = created_dir.parent() {
+            sync_dir(parent, &mut synced).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn deliveries(g: &Gateway) -> Result<()> {
     let mut tick = interval(StdDuration::from_secs(5));
     let cleanup = g.storage.artifact_root.join(".cleanup");
-    fs::create_dir_all(&cleanup).await?;
+    let created_cleanup = create_dir_all_tracking(&cleanup).await?;
+    sync_dir_and_ancestors(&cleanup, &created_cleanup).await?;
     loop {
         tick.tick().await;
         // A crash or failed DELETE after mark_delivered must not leak staging.
@@ -310,7 +377,7 @@ async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
     let receipt = cleanup.join(id.as_str());
     if status.delivered_at.is_none() {
         let dest = root.join(id.as_str());
-        fs::create_dir_all(&dest).await?;
+        let created_dest = create_dir_all_tracking(&dest).await?;
         ensure!(
             fs::symlink_metadata(&dest).await?.is_dir(),
             "invalid delivery directory"
@@ -343,16 +410,18 @@ async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
             out.sync_all().await?;
             fs::rename(tmp, target).await?;
         }
-        File::open(dest).await?.sync_all().await?;
-        fs::create_dir_all(&cleanup).await?;
+        let created_cleanup = create_dir_all_tracking(&cleanup).await?;
         File::create(&receipt).await?.sync_all().await?;
-        File::open(&cleanup).await?.sync_all().await?;
-        File::open(root).await?.sync_all().await?;
+        let mut created = created_dest;
+        created.extend(created_cleanup);
+        sync_dir_and_ancestors(&dest, &created).await?;
+        sync_dir_and_ancestors(&cleanup, &[]).await?;
         ensure!(g.db.mark_delivered(id, worker).await?, "delivery fenced");
     }
     for a in &result.artifacts {
         g.staging.delete(&key(a)).await?;
     }
     fs::remove_file(receipt).await?;
+    File::open(&cleanup).await?.sync_all().await?;
     Ok(())
 }

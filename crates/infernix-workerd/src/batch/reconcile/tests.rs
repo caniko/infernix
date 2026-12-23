@@ -570,3 +570,199 @@ async fn pre_claim_job_failures_back_off_exponentially_without_crash_looping() {
     assert_eq!(api.0.lock().unwrap().len(), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn pre_claim_registered_and_admission_denied_complete_workers_back_off_until_claim() {
+    let cluster = TestCluster::start();
+    let db = fresh_database(&cluster).await.unwrap();
+    let profile = Profile {
+        name: "edit".into(),
+        workload: "vagrant".into(),
+        queue: "gpu".into(),
+        vendor: "gpu-amd".into(),
+        min_vram_mib: 8192,
+        region: "eu".into(),
+        image: format!("edit@sha256:{}", "a".repeat(64)),
+        manifest_digest: "b".repeat(64),
+        config_map: "edit".into(),
+        config_sha256: "d".repeat(64),
+        max_workers: 2,
+        max_attempts: 2,
+        weight_storage_gib: 10,
+        deadline_seconds: 900,
+    };
+    let s3 = Server::start(cluster.root()).await;
+    let mut st = storage(cluster.root(), &s3);
+    // Exercise deeply nested artifact_root creation and ancestor fsync.
+    st.artifact_root = cluster.root().join("nested").join("deep").join("outputs");
+    let g = Arc::new(Gateway {
+        db: db.clone(),
+        staging: s3.source("staging"),
+        profiles: vec![profile],
+        principals: vec![Principal {
+            owner: "alice".into(),
+            token_sha256: result::sha256_bytes(b"alice"),
+            profiles: ["edit".into()].into(),
+            inputs: BTreeSet::new(),
+        }],
+        storage: st,
+    });
+    let p = &g.profiles[0];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/jobs", listener.local_addr().unwrap());
+    let app = router(g.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth("alice")
+        .json(&json!({"profile":"edit","parameters":{"steps":1},"seed":77,"inputs":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let job_id = JobId::new(
+        resp.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
+
+    let api = Capacity::default();
+    let mut backoff = PreClaimBackoff::default();
+    tokio::time::pause();
+
+    // 1. Worker registers, skips claiming (e.g. admission gate denied), and exits 0 (Complete).
+    // Pending due work is unchanged -> MUST back off instead of resetting and spin-looping.
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    let first_name = api.0.lock().unwrap()[0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    db.register_worker(&WorkerProfile {
+        id: WorkerId::new(first_name).unwrap(),
+        boot_id: Uuid::new_v4().to_string(),
+        capabilities: p.requirements(),
+        concurrency: 1,
+        drained: false,
+    })
+    .await
+    .unwrap();
+    api.0.lock().unwrap()[0]["status"] =
+        json!({"conditions":[{"type":"Complete","status":"True"}]});
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(backoff.consecutive_failures, 1);
+    assert!(api.0.lock().unwrap().is_empty());
+
+    // 2. After 5s backoff expires, canary launches, registers, and exits Failed before claiming.
+    // Registration alone must NOT exempt it from pre-claim backoff.
+    tokio::time::advance(StdDuration::from_secs(6)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    let second_name = api.0.lock().unwrap()[0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    db.register_worker(&WorkerProfile {
+        id: WorkerId::new(second_name).unwrap(),
+        boot_id: Uuid::new_v4().to_string(),
+        capabilities: p.requirements(),
+        concurrency: 1,
+        drained: false,
+    })
+    .await
+    .unwrap();
+    api.0.lock().unwrap()[0]["status"] = json!({"conditions":[{"type":"Failed","status":"True"}]});
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(backoff.consecutive_failures, 2);
+    assert!(api.0.lock().unwrap().is_empty());
+
+    // 3. After 10s backoff expires, worker registers AND actually claims the job -> backoff resets!
+    tokio::time::advance(StdDuration::from_secs(11)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    let third_name = api.0.lock().unwrap()[0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third_boot = Uuid::new_v4().to_string();
+    let third_worker = WorkerProfile {
+        id: WorkerId::new(third_name).unwrap(),
+        boot_id: third_boot.clone(),
+        capabilities: p.requirements(),
+        concurrency: 1,
+        drained: false,
+    };
+    db.register_worker(&third_worker).await.unwrap();
+    let claimed = db
+        .claim(
+            &third_worker.id,
+            &third_boot,
+            &third_worker
+                .capabilities
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            &[(p.workload.clone(), p.queue.clone())],
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.lease.job_id, job_id);
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(backoff.consecutive_failures, 0);
+    assert!(backoff.next_launch_at.is_none());
+
+    // 4. Verify delivery into non-existent nested artifact_root creates and fsyncs all ancestors.
+    let payload = b"ok";
+    let digest_hex = result::sha256_bytes(payload);
+    let out_key = format!(
+        "/staging/{}/{}/output",
+        job_id.as_str(),
+        claimed.lease.attempt
+    );
+    s3.objects
+        .lock()
+        .unwrap()
+        .data
+        .insert(out_key, payload.as_slice().into());
+    let res_doc = json!({
+        "artifacts": [{
+            "source": "output",
+            "path": "out",
+            "size": payload.len(),
+            "sha256": digest_hex,
+            "mime": "text/plain"
+        }],
+        "contentFingerprint": "a".repeat(64),
+        "cacheHit": false,
+        "validation": {"state": "ok", "findings": []},
+        "telemetry": {
+            "peakVramBytes": 1,
+            "peakRssBytes": 1,
+            "gpuSeconds": 1,
+            "cpuSeconds": 0,
+            "maxTempC": null,
+            "maxPowerW": null,
+            "device": "amd",
+            "backend": "rocm"
+        }
+    });
+    assert!(db.complete(&claimed.lease, &res_doc).await.unwrap());
+    deliver(&g, &job_id, &third_worker.id).await.unwrap();
+    assert_eq!(
+        std::fs::read(g.storage.artifact_root.join(job_id.as_str()).join("output")).unwrap(),
+        payload
+    );
+    assert!(
+        db.status(&job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some()
+    );
+    server.abort();
+}

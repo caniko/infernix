@@ -1,13 +1,12 @@
 # Endpoint declarations — the central abstraction for local Infernix-backed
 # model endpoints that other HM modules consume.
-{ lib, ... }:
-let
+{lib, ...}: let
   inherit (lib) mkOption types;
 
   endpointSubmodule = types.submodule {
     options = {
       type = mkOption {
-        type = types.enum [ "ollama" "llama-swap" ];
+        type = types.enum ["ollama" "llama-swap"];
         description = "Backend type.";
       };
 
@@ -38,13 +37,13 @@ let
       };
 
       locality = mkOption {
-        type = types.enum [ "local-only" "network-allowed" ];
+        type = types.enum ["local-only" "network-allowed"];
         default = "local-only";
         description = "Network locality permitted for this endpoint.";
       };
 
       dataResidency = mkOption {
-        type = types.enum [ "local-only" "eu" "ch" "us" "unrestricted" ];
+        type = types.enum ["local-only" "eu" "ch" "us" "unrestricted"];
         default = "local-only";
         description = "Data-residency class advertised by this endpoint.";
       };
@@ -72,8 +71,8 @@ let
             };
 
             capabilities = mkOption {
-              type = types.listOf (types.enum [ "chat" "embeddings" "rerank" ]);
-              default = [ ];
+              type = types.listOf (types.enum ["chat" "vision" "embeddings" "rerank"]);
+              default = [];
               description = "API capabilities this model is allowed to serve.";
             };
 
@@ -85,16 +84,15 @@ let
             };
           };
         });
-        default = { };
+        default = {};
         description = "Models available on this endpoint.";
       };
     };
   };
-in
-{
+in {
   options.services.infernix.endpoints = mkOption {
     type = types.attrsOf endpointSubmodule;
-    default = { };
+    default = {};
     description = ''
       Named local model endpoints. Each endpoint describes a reachable Infernix-
       backed model backend that other Infernix HM modules and downstream config

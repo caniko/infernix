@@ -147,6 +147,7 @@
     text = ''
       set -eu
       install -d -m 0750 -o infernix-worker -g infernix-worker /run/infernix-workload
+      ${lib.optionalString useLocalProxy "install -d -m 0750 -o infernix-worker -g infernix-worker ${lib.escapeShellArg proxySocketDir}"}
       umask 077
 
       # Quote each keyword value for PostgreSQL, then quote the entire DSN
@@ -622,6 +623,7 @@ in {
         "frames"
         "weights"
       ]
-      ++ lib.optionals imageHandoff (map (name: "z ${cfg.modelRoot}/.venvs/${name} 0750 infernix-worker infernix-worker -") (lib.attrNames cfg.adapters));
+      ++ lib.optionals imageHandoff (map (name: "z ${cfg.modelRoot}/.venvs/${name} 0750 infernix-worker infernix-worker -") (lib.attrNames cfg.adapters))
+      ++ lib.optional useLocalProxy "d ${proxySocketDir} 0750 infernix-worker infernix-worker -";
   };
 }

@@ -4,7 +4,12 @@ use std::future::IntoFuture;
 mod tests;
 
 pub async fn run(path: &Path) -> Result<()> {
-    let cfg: Controller = serde_json::from_slice(&std::fs::read(path)?)?;
+    let contents = std::fs::read_to_string(path)?;
+    let cfg: Controller = if path.extension().is_some_and(|ext| ext == "toml") {
+        toml::from_str(&contents)?
+    } else {
+        serde_json::from_str(&contents)?
+    };
     ensure!(
         cfg.listen.ip().is_loopback(),
         "serve the batch gateway behind a local TLS terminator"
@@ -18,8 +23,15 @@ pub async fn run(path: &Path) -> Result<()> {
         cfg.storage
             .proxy_image
             .split_once("@sha256:")
-            .is_some_and(|(_, d)| digest(d)),
+            .is_some_and(|(image, d)| !image.is_empty() && digest(d)),
         "unpinned proxy"
+    );
+    ensure!(
+        cfg.storage.proxy_upstream.port() != 0
+            && !cfg.storage.proxy_upstream.ip().is_unspecified()
+            && !cfg.storage.proxy_upstream.ip().is_loopback()
+            && !cfg.storage.proxy_sni.trim().is_empty(),
+        "invalid ledger proxy endpoint"
     );
     ensure!(
         cfg.principals
@@ -216,18 +228,23 @@ async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
             let target = dest.join(&artifact.source);
             if target.try_exists()? {
                 ensure!(
-                    result::sha256_file(&target).ok().as_ref() == Some(&artifact.sha256),
+                    target.symlink_metadata()?.is_file()
+                        && result::sha256_file(&target).is_ok_and(|hash| hash == artifact.sha256),
                     "conflicting delivered output"
                 );
                 continue;
             }
             let tmp = dest.join(format!(".{}.part", artifact.source));
-            std::fs::copy(&artifact.path, &tmp)?;
+            if tmp.try_exists()? {
+                std::fs::remove_file(&tmp)?;
+            }
+            let mut out = std::fs::File::create_new(&tmp)?;
+            std::io::copy(&mut std::fs::File::open(&artifact.path)?, &mut out)?;
             ensure!(
-                result::sha256_file(&tmp).ok().as_ref() == Some(&artifact.sha256),
+                result::sha256_file(&tmp).is_ok_and(|hash| hash == artifact.sha256),
                 "artifact changed during delivery"
             );
-            std::fs::File::open(&tmp)?.sync_all()?;
+            out.sync_all()?;
             std::fs::rename(tmp, target)?;
         }
         std::fs::File::open(dest)?.sync_all()?;

@@ -75,9 +75,15 @@ async fn five_minute_bringup_and_stream_safe_idle_drain() {
         hub: Some(Hub::sender(url, HeaderValue::from_static("Bearer user")).unwrap()),
     };
     let app = router(state.clone());
+    let readiness = || {
+        app.clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+    };
+    assert_eq!(readiness().await.unwrap().status(), 503);
     let client = Client::new();
     reconcile(&cluster, &b, d, None).await.unwrap();
     health::refresh(&state, &client).await;
+    assert_eq!(readiness().await.unwrap().status(), 200);
     assert_eq!(
         app.clone()
             .oneshot(request("Bearer bad"))

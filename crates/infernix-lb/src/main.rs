@@ -178,6 +178,7 @@ async fn main() -> Result<()> {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(readiness))
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
@@ -191,6 +192,27 @@ async fn shutdown_signal() {
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
+}
+
+// A cold target is routable: requests can enqueue a wake. Do not send traffic
+// to a balancer with no current routing observations.
+async fn readiness(State(state): State<AppState>) -> StatusCode {
+    let routable = state.backends.iter().any(|backend| {
+        let snapshot = backend.snapshot.lock().unwrap();
+        backend.cfg.models.iter().any(|model| {
+            model.capabilities.iter().any(|cap| {
+                matches!(
+                    snapshot.decision(model, *cap),
+                    Decision::Ready | Decision::Cold
+                )
+            })
+        })
+    });
+    if routable {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {

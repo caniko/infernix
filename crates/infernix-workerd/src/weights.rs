@@ -92,6 +92,11 @@ impl Location {
                     && hex(&p.rev, 40)
                     && path(&p.file)
                     && p.file != "COMPLETE.json"
+                    && !p.file.starts_with("COMPLETE.json/")
+                    && !p
+                        .file
+                        .match_indices('/')
+                        .any(|(i, _)| m.required_files.contains(&p.file[..i]))
                     && p.size_bytes > 0
                     && digest(&p.sha256),
                 "invalid file pin"
@@ -115,8 +120,18 @@ impl Location {
         );
         self.check_dir(&self.root.join(&self.digest), &m).await
     }
+    async fn check_marker(&self, dir: &Path) -> Result<()> {
+        let marker = dir.join("COMPLETE.json");
+        ensure!(
+            fs::symlink_metadata(dir).await?.is_dir()
+                && fs::symlink_metadata(&marker).await?.is_file(),
+            "invalid model directory or completion marker"
+        );
+        self.parse(&fs::read(marker).await?)?;
+        Ok(())
+    }
     async fn check_dir(&self, dir: &Path, m: &Manifest) -> Result<()> {
-        self.parse(&fs::read(dir.join("COMPLETE.json")).await?)?;
+        self.check_marker(dir).await?;
         let mut buf = vec![0; 256 * 1024];
         for p in &m.files {
             copy_checked(dir, p, None, &mut buf).await?;
@@ -135,7 +150,7 @@ impl Location {
         }
         let upstream = if let Source::Bucket(bucket) = &source {
             let dir = bucket.join(&self.digest);
-            self.parse(&fs::read(dir.join("COMPLETE.json")).await?)?;
+            self.check_marker(&dir).await?;
             Some(dir)
         } else {
             None
@@ -307,6 +322,21 @@ mod tests {
             .await
             .unwrap();
         pvc.verify(&config).await.unwrap();
+        #[cfg(unix)]
+        {
+            let dir = pvc.root.join(&digest);
+            let marker = dir.join("COMPLETE.json");
+            fs::remove_file(&marker).await.unwrap();
+            fs::symlink(&config, &marker).await.unwrap();
+            assert!(pvc.verify(&config).await.is_err());
+            fs::remove_file(&marker).await.unwrap();
+            fs::copy(&config, &marker).await.unwrap();
+            fs::rename(&dir, root.join("elsewhere")).await.unwrap();
+            fs::symlink(root.join("elsewhere"), &dir).await.unwrap();
+            assert!(pvc.verify(&config).await.is_err());
+            fs::remove_file(&dir).await.unwrap();
+            fs::rename(root.join("elsewhere"), &dir).await.unwrap();
+        }
         fs::write(pvc.root.join(&digest).join("b.gguf"), "abd")
             .await
             .unwrap();

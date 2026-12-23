@@ -65,9 +65,12 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         ledger_secret: "db".into(),
         proxy_secret: "proxy".into(),
         proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
+        proxy_upstream: "192.0.2.1:5432".parse().unwrap(),
+        proxy_sni: "ledger.example.org".into(),
         staging_root: cluster.root().join("stage"),
         artifact_root: cluster.root().join("outputs"),
     };
+    let mut fingerprints = Vec::new();
     for (vendor, resource) in [
         ("cpu", None),
         ("gpu-nvidia", Some("nvidia.com/gpu")),
@@ -80,8 +83,48 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         assert_eq!(job["apiVersion"], "batch/v1");
         assert_eq!(job["spec"]["backoffLimit"], 0);
         assert_eq!(job["spec"]["parallelism"], 1);
+        let key = fingerprint(&json!({"profile":"edit"}), &profile.requirements()).unwrap();
+        assert!(!fingerprints.contains(&key));
+        fingerprints.push(key);
         let spec = &job["spec"]["template"]["spec"];
+        assert_eq!(spec["securityContext"]["runAsNonRoot"], true);
+        assert_eq!(
+            spec["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        assert_eq!(spec["automountServiceAccountToken"], false);
+        for field in ["containers", "initContainers"] {
+            for container in spec[field].as_array().unwrap() {
+                let context = &container["securityContext"];
+                assert_eq!(context["allowPrivilegeEscalation"], false);
+                assert_eq!(context["capabilities"]["drop"], json!(["ALL"]));
+            }
+        }
         assert_eq!(spec["initContainers"][0]["args"][2], "init-weights");
+        let proxy = &spec["initContainers"][1];
+        assert_eq!(proxy["restartPolicy"], "Always");
+        assert_eq!(
+            proxy["startupProbe"]["exec"]["command"],
+            json!(["/usr/bin/pg_isready", "-h", "127.0.0.1"])
+        );
+        assert_eq!(
+            proxy["args"],
+            json!([
+                "postgres-proxy",
+                "--listen",
+                "127.0.0.1:5432",
+                "--upstream",
+                "192.0.2.1:5432",
+                "--sni",
+                "ledger.example.org",
+                "--ca-der",
+                "/etc/ledger/ca.der",
+                "--client-cert-der",
+                "/etc/ledger/client.der",
+                "--client-key-der",
+                "/etc/ledger/client.key.der"
+            ])
+        );
         let worker = &spec["containers"][0];
         assert_eq!(
             worker["args"],
@@ -206,14 +249,30 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     let path = g.storage.staging_root.join(id.as_str()).join("2");
     std::fs::create_dir_all(&path).unwrap();
     std::fs::write(path.join("out"), b"abc").unwrap();
-    let value = json!({"artifacts":[{"source":"output","path":"out","size":3,"sha256":result::sha256_bytes(b"abc"),"mime":"text/plain"}],"contentFingerprint":"a".repeat(64),"cacheHit":false,"validation":{"state":"ok","findings":[]},"telemetry":{"peakVramBytes":1,"peakRssBytes":1,"gpuSeconds":1,"cpuSeconds":0,"maxTempC":null,"maxPowerW":null,"device":"amd","backend":"rocm"}});
+    std::fs::write(path.join("meta"), b"xyz").unwrap();
+    let value = json!({"artifacts":[
+        {"source":"metadata","path":"meta","size":3,"sha256":result::sha256_bytes(b"xyz"),"mime":"text/plain"},
+        {"source":"output","path":"out","size":3,"sha256":result::sha256_bytes(b"abc"),"mime":"text/plain"}
+    ],"contentFingerprint":"a".repeat(64),"cacheHit":false,"validation":{"state":"ok","findings":[]},"telemetry":{"peakVramBytes":1,"peakRssBytes":1,"gpuSeconds":1,"cpuSeconds":0,"maxTempC":null,"maxPowerW":null,"device":"amd","backend":"rocm"}});
     assert!(db.complete(&lease, &value).await.unwrap());
     finished();
     sync(&g, &api, p).await.unwrap();
     assert_eq!(api.0.lock().unwrap().len(), 1);
     let dest = g.storage.artifact_root.join(id.as_str());
     std::fs::create_dir_all(&dest).unwrap();
-    std::fs::write(dest.join("output"), b"abc").unwrap();
+    std::fs::write(dest.join("output"), b"bad").unwrap();
+    assert!(deliver(&g, &id, &lease.worker_id).await.is_err());
+    assert_eq!(std::fs::read(dest.join("metadata")).unwrap(), b"xyz");
+    assert!(
+        db.status(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_none()
+    );
+    std::fs::remove_file(dest.join("output")).unwrap();
+    std::fs::write(dest.join(".output.part"), b"a").unwrap();
     deliver(&g, &id, &lease.worker_id).await.unwrap();
     sync(&g, &api, p).await.unwrap();
     assert!(api.0.lock().unwrap().is_empty());

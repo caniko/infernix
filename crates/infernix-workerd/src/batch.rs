@@ -33,6 +33,8 @@ struct Storage {
     ledger_secret: String,
     proxy_image: String,
     proxy_secret: String,
+    proxy_upstream: std::net::SocketAddr,
+    proxy_sni: String,
     staging_root: PathBuf,
     artifact_root: PathBuf,
 }
@@ -103,7 +105,8 @@ impl Profile {
     }
     fn job(&self, storage: &Storage) -> Value {
         let name = format!("infx-{}", Uuid::new_v4().simple());
-        let labels = json!({"infernix.io/profile":self.name,"app.kubernetes.io/managed-by":"infernix-workerd"});
+        let labels = json!({"infernix.io/profile":self.name,"app.kubernetes.io/managed-by":"infernix-workerd","canix.io/inference-class":"batch"});
+        let restricted = json!({"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}});
         let mut resources = json!({});
         let mut affinity = json!({});
         if self.vendor != "cpu" {
@@ -115,21 +118,34 @@ impl Profile {
             resources = json!({"limits":{(device):1},"requests":{(device):1}});
             affinity = json!({"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"infernix.io/vram-mib","operator":"Gt","values":[(self.min_vram_mib-1).to_string()]}]}]}}});
         }
-        let worker = json!({"name":"worker","image":self.image,"command":["infernix-workerd"],"args":["--config","/weights/worker.toml","worker","--once"],"resources":resources,
+        let worker = json!({"name":"worker","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/worker.toml","worker","--once"],"resources":resources,
             "env":[{"name":"INFERNIX_K8S_JOB","value":name},{"name":"INFERNIX_K8S_PROFILE","value":serde_json::to_string(self).expect("serializable profile")},
                 {"name":"INFERNIX_WORKLOAD_DATABASE_URL","valueFrom":{"secretKeyRef":{"name":storage.ledger_secret,"key":"url"}}},
                 {"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"},{"name":"INFERNIX_MODEL_ROOT","value":format!("/models/{}",self.manifest_digest)}],
-            "volumeMounts":[{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models","readOnly":true},{"name":"staging","mountPath":"/staging"},{"name":"inputs","mountPath":"/inputs","readOnly":true}]});
-        let init = json!({"name":"init-weights","image":self.image,"command":["infernix-workerd"],"args":["--config","/weights/manifest.json","init-weights","--root","/models","--bucket","/bucket","--region",self.region,"--digest",self.manifest_digest],
+            "volumeMounts":[{"name":"tmp","mountPath":"/tmp"},{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models","readOnly":true},{"name":"staging","mountPath":"/staging"},{"name":"inputs","mountPath":"/inputs","readOnly":true}]});
+        let init = json!({"name":"init-weights","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/manifest.json","init-weights","--root","/models","--bucket","/bucket","--region",self.region,"--digest",self.manifest_digest],
             "volumeMounts":[{"name":"bucket","mountPath":"/bucket","readOnly":true},{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models"}]});
         // Native sidecar exits with the worker. Only the proxy sees client keys.
-        let proxy = json!({"name":"ledger-mtls","image":storage.proxy_image,"restartPolicy":"Always","volumeMounts":[{"name":"proxy","mountPath":"/etc/ledger","readOnly":true}],"startupProbe":{"exec":{"command":["/usr/bin/pg_isready","-h","127.0.0.1"]},"periodSeconds":2,"failureThreshold":30}});
+        let proxy = json!({
+            "name":"ledger-mtls","image":storage.proxy_image,"restartPolicy":"Always",
+            "securityContext":restricted,
+            "args":["postgres-proxy","--listen","127.0.0.1:5432",
+                "--upstream",storage.proxy_upstream,"--sni",storage.proxy_sni,
+                "--ca-der","/etc/ledger/ca.der","--client-cert-der","/etc/ledger/client.der",
+                "--client-key-der","/etc/ledger/client.key.der"],
+            "volumeMounts":[{"name":"proxy","mountPath":"/etc/ledger","readOnly":true}],
+            "startupProbe":{"exec":{"command":["/usr/bin/pg_isready","-h","127.0.0.1"]},"periodSeconds":2,"failureThreshold":30}
+        });
         let volumes = json!([{"name":"weights","configMap":{"name":self.config_map}},{"name":"proxy","secret":{"secretName":storage.proxy_secret}},
+            {"name":"tmp","emptyDir":{}},
             {"name":"models","ephemeral":{"volumeClaimTemplate":{"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":format!("{}Gi",self.weight_storage_gib)}}}}}},
             {"name":"bucket","persistentVolumeClaim":{"claimName":storage.bucket_pvc,"readOnly":true}},{"name":"inputs","persistentVolumeClaim":{"claimName":storage.inputs_pvc,"readOnly":true}},
             {"name":"staging","persistentVolumeClaim":{"claimName":storage.staging_pvc}}]);
         json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":name,"labels":labels},"spec":{"backoffLimit":0,"parallelism":1,"completions":1,"activeDeadlineSeconds":self.deadline_seconds,
-            "template":{"metadata":{"labels":labels},"spec":{"restartPolicy":"Never","automountServiceAccountToken":false,"nodeSelector":{"topology.kubernetes.io/region":self.region},"affinity":affinity,"volumes":volumes,"initContainers":[init,proxy],"containers":[worker]}}}})
+            "template":{"metadata":{"labels":labels},"spec":{"restartPolicy":"Never","automountServiceAccountToken":false,
+                "serviceAccountName":"canix-inference-workload",
+                "securityContext":{"runAsNonRoot":true,"runAsUser":10003,"runAsGroup":10003,"fsGroup":10003,"seccompProfile":{"type":"RuntimeDefault"}},
+                "nodeSelector":{"topology.kubernetes.io/region":self.region},"affinity":affinity,"volumes":volumes,"initContainers":[init,proxy],"containers":[worker]}}}})
     }
 }
 
@@ -230,6 +246,13 @@ struct Submission {
     seed: u64,
     parameters: BTreeMap<String, Value>,
 }
+
+// Workers cannot claim a previous placement's jobs after a profile changes.
+fn fingerprint(payload: &Value, requirements: &BTreeSet<String>) -> Result<InputFingerprint> {
+    let bytes = serde_json::to_vec(&(payload, requirements))?;
+    Ok(InputFingerprint::new(result::sha256_bytes(&bytes))?)
+}
+
 async fn enqueue(
     State(g): State<Arc<Gateway>>,
     headers: HeaderMap,
@@ -250,14 +273,14 @@ async fn enqueue(
     }
     let mut payload = json!({"owner":principal.owner,"profile":p.name,"inputs":input.inputs,"seed":input.seed,"parameters":input.parameters,"manifest":p.manifest_digest,"adapter":p.image,"config":p.config_sha256});
     payload.sort_all_objects();
-    let fingerprint = result::sha256_bytes(&serde_json::to_vec(&payload).map_err(unavailable)?);
+    let requirements = p.requirements();
     let job = JobSpec {
         id: JobId::new(Uuid::new_v4().to_string()).map_err(unavailable)?,
         workload: p.workload.clone(),
         queue: p.queue.clone(),
-        input_fingerprint: InputFingerprint::new(fingerprint).map_err(unavailable)?,
+        input_fingerprint: fingerprint(&payload, &requirements).map_err(unavailable)?,
         payload,
-        requirements: p.requirements(),
+        requirements,
         priority: 0,
         max_attempts: p.max_attempts,
     };

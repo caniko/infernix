@@ -425,10 +425,11 @@ fn select_backend(
         match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
             Decision::Denied => outcome.denied = true,
             Decision::Unavailable => {}
-            Decision::Cold | Decision::Ready => {
+            decision @ (Decision::Cold | Decision::Ready) => {
                 outcome.allowed = true;
                 candidates.push((
                     backend.cfg.priority,
+                    decision != Decision::Ready,
                     backend.in_flight.load(Ordering::SeqCst),
                     std::cmp::Reverse(backend.cfg.weight),
                     backend,
@@ -437,8 +438,8 @@ fn select_backend(
             }
         }
     }
-    candidates.sort_by_key(|(priority, n, weight, _, _)| (*priority, *n, *weight));
-    for (_, _, _, backend, model) in candidates {
+    candidates.sort_by_key(|(priority, cold, n, weight, _, _)| (*priority, *cold, *n, *weight));
+    for (_, _, _, _, backend, model) in candidates {
         // Reservation and the transition to draining share one linearization point.
         let mut snapshot = backend.snapshot.lock().unwrap();
         match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {

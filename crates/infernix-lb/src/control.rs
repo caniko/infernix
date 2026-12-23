@@ -182,7 +182,7 @@ impl Hub {
                             }
                             Ok(Action::Idle) => {
                                 let m = &b.cfg.models[0];
-                                if let Err(error) = client
+                                match client
                                     .post(format!("{url}/wakes/idle"))
                                     .header(header::AUTHORIZATION, &controller)
                                     .json(&json!({
@@ -194,7 +194,12 @@ impl Hub {
                                     .await
                                     .and_then(|r| r.error_for_status())
                                 {
-                                    warn!(%error, provider = b.cfg.id, "wake idle transition failed");
+                                    Ok(_) => {
+                                        b.snapshot.lock().unwrap().hub_idle_confirmed = true;
+                                    }
+                                    Err(error) => {
+                                        warn!(%error, provider = b.cfg.id, "wake idle transition failed");
+                                    }
                                 }
                             }
                             Ok(Action::None) => {}
@@ -234,7 +239,9 @@ impl Hub {
                     .await;
                 if sent.is_ok_and(|r| r.status() == StatusCode::ACCEPTED) {
                     let mut s = hint.backend.snapshot.lock().unwrap();
-                    s.draining = false;
+                    if !s.scaling_down {
+                        s.draining = false;
+                    }
                     s.last_used = Instant::now();
                     s.failed = None;
                 } else {
@@ -471,20 +478,18 @@ fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
     let Some(strs) = strs else {
         return false;
     };
-    let core_ok = strs.len() >= 11
+    let core_ok = strs.len() == 11
         && strs[0] == "--config"
         && strs[1] == "/weights/manifest.json"
         && strs[2] == "init-weights"
         && strs[3] == "--root"
         && strs[4] == "/models"
-        && matches!(strs[5], "--bucket" | "--bucket-url")
+        && strs[5] == "--bucket"
         && !strs[6].is_empty()
         && strs[7] == "--region"
         && strs[8] == d.region
         && strs[9] == "--digest"
-        && strs[10] == d.manifest_digest
-        && (strs.len() == 11
-            || (strs.len() == 13 && strs[11] == "--token-file" && !strs[12].is_empty()));
+        && strs[10] == d.manifest_digest;
     let models_mount_ok = init["volumeMounts"].as_array().is_some_and(|v| {
         v.iter()
             .filter(|m| {
@@ -659,6 +664,12 @@ enum Action<'a> {
     Settle(&'a str, bool),
     Idle,
 }
+struct ScalingDownGuard<'a>(&'a Backend);
+impl Drop for ScalingDownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.snapshot.lock().unwrap().scaling_down = false;
+    }
+}
 async fn reconcile<'a>(
     api: &impl Scale,
     b: &Backend,
@@ -682,9 +693,14 @@ async fn reconcile<'a>(
     };
     let mut scale = None;
     let mut settle = None;
+    let mut need_idle = false;
+    let mut _scale_guard = None;
     {
         let mut s = b.snapshot.lock().unwrap();
         s.pod_status(status.ready);
+        if status.replicas > 0 {
+            s.hub_idle_confirmed = false;
+        }
         if let Some(w) = wake {
             if w.remaining_ms <= 0
                 || w.manifest_digest != d.manifest_digest
@@ -704,6 +720,11 @@ async fn reconcile<'a>(
                     settle = Some((w.id.as_str(), true));
                 }
             }
+        } else if status.replicas == 0 {
+            s.draining = false;
+            if !s.hub_idle_confirmed {
+                need_idle = true;
+            }
         } else if status.replicas == 1
             && !s.draining
             && s.last_used.elapsed() >= Duration::from_secs(900)
@@ -713,25 +734,28 @@ async fn reconcile<'a>(
             return Ok(Action::None);
         }
         if s.draining && b.in_flight.load(Ordering::SeqCst) == 0 && status.replicas == 1 {
+            s.scaling_down = true;
+            _scale_guard = Some(ScalingDownGuard(b));
             scale = Some(0);
         }
     }
     let mut idled = false;
     if let Some(replicas) = scale {
-        if replicas == 0 && !b.snapshot.lock().unwrap().draining {
-            return Ok(Action::None);
-        }
         api.patch(d, &status.version, replicas).await?;
         if replicas == 0 {
             let mut s = b.snapshot.lock().unwrap();
             s.draining = false;
+            s.scaling_down = false;
+            s.hinted = None;
+            s.hub_idle_confirmed = false;
             s.pod_status(false);
             idled = true;
         }
     }
+    drop(_scale_guard);
     if let Some((id, ready)) = settle {
         Ok(Action::Settle(id, ready))
-    } else if idled {
+    } else if idled || need_idle {
         Ok(Action::Idle)
     } else {
         Ok(Action::None)

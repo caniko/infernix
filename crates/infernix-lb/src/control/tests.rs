@@ -476,3 +476,134 @@ async fn status_error_leaves_unobserved_and_rejected_429_wake_preserves_drain() 
     );
     assert_eq!(*cluster.patches.lock().unwrap(), [0]);
 }
+
+#[tokio::test]
+async fn scale_down_blocks_streaming_admission_and_equal_priority_warm_preempts_cold() {
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let hits = wake_hits.clone();
+    let url = serve(
+        Router::new()
+            .route(
+                "/permit",
+                post(|| async {
+                    Json(json!({
+                        "manifestDigest":"c".repeat(64),
+                        "backendImageDigest":format!("sha256:{}","d".repeat(64)),
+                        "validForMs":60000,"region":"eu","gpu_feature":"cpu",
+                        "backend_kind":"llama-server","revision":"r","quantization":"q4"
+                    }))
+                }),
+            )
+            .route(
+                "/wakes",
+                post(move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::ACCEPTED
+                }),
+            )
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"m@r"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async { Json(json!({"choices":[{"message":{"content":"ok"}}]})) }),
+            ),
+    )
+    .await;
+    struct SlowScale {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        replicas: AtomicUsize,
+    }
+    impl Scale for SlowScale {
+        async fn status(&self, _: &Deployment, _: &ModelConfig) -> Result<Status> {
+            Ok(Status {
+                replicas: self.replicas.load(Ordering::SeqCst) as u64,
+                ready: self.replicas.load(Ordering::SeqCst) == 1,
+                version: "1".into(),
+            })
+        }
+        async fn patch(&self, _: &Deployment, _: &str, n: u8) -> Result<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.replicas.store(n.into(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let b = backend(&url);
+    let d = b.cfg.cluster.as_ref().unwrap();
+    let cluster = Arc::new(SlowScale {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        replicas: AtomicUsize::new(1),
+    });
+    let hub = Hub::sender(url.clone(), HeaderValue::from_static("Bearer user")).unwrap();
+    let state = AppState {
+        client: Client::new(),
+        backends: Arc::new(vec![b.clone()]),
+        hub: Some(hub.clone()),
+    };
+    assert_eq!(
+        reconcile(cluster.as_ref(), &b, d, None).await.unwrap(),
+        Action::None
+    );
+    health::refresh(&state, &state.client).await;
+    b.snapshot.lock().unwrap().draining = true;
+    let c_task = cluster.clone();
+    let b_task = b.clone();
+    let task = tokio::spawn(async move {
+        let d = b_task.cfg.cluster.as_ref().unwrap();
+        reconcile(c_task.as_ref(), &b_task, d, None).await.unwrap();
+    });
+    cluster.entered.notified().await;
+    // While patch(0) is in flight, a 202 wake must NOT clear scaling_down or admit traffic onto the terminating pod.
+    let r1 = router(state.clone())
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 503);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+    let r2 = router(state.clone())
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 503);
+    cluster.release.notify_one();
+    task.await.unwrap();
+    assert!(!b.snapshot.lock().unwrap().scaling_down);
+    // Unconfirmed zero-replica state continues emitting Action::Idle until Hub confirms.
+    assert_eq!(
+        reconcile(cluster.as_ref(), &b, d, None).await.unwrap(),
+        Action::Idle
+    );
+    b.snapshot.lock().unwrap().hub_idle_confirmed = true;
+    assert_eq!(
+        reconcile(cluster.as_ref(), &b, d, None).await.unwrap(),
+        Action::None
+    );
+    // Equal-priority warm backend with active in_flight must serve without waking a cold peer.
+    let before_hits = wake_hits.load(Ordering::SeqCst);
+    let mut warm = backend(&url);
+    let cfg = &mut Arc::get_mut(&mut warm).unwrap().cfg;
+    cfg.id = "warm".into();
+    cfg.cluster = None;
+    cfg.priority = b.cfg.priority;
+    cfg.max_in_flight = 4;
+    warm.in_flight.store(1, Ordering::SeqCst);
+    let state2 = AppState {
+        client: Client::new(),
+        backends: Arc::new(vec![b.clone(), warm]),
+        hub: Some(hub),
+    };
+    health::refresh(&state2, &state2.client).await;
+    let ok = router(state2)
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(wake_hits.load(Ordering::SeqCst), before_hits);
+}

@@ -318,7 +318,7 @@ fn check_telemetry(telemetry: &Value) -> std::result::Result<(), ValidationError
 }
 
 /// `[a-z0-9][a-z0-9_.-]{0,62}` from spec section 2.
-fn valid_source(source: &str) -> bool {
+pub(crate) fn valid_source(source: &str) -> bool {
     let mut characters = source.chars();
     let Some(first) = characters.next() else {
         return false;

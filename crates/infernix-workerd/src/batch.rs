@@ -326,13 +326,22 @@ async fn artifact(
         return Err(StatusCode::NOT_FOUND);
     }
     let result = s.result.ok_or(StatusCode::NOT_FOUND)?;
+    if !result::valid_source(&source) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let item = result["artifacts"]
         .as_array()
         .and_then(|items| items.iter().find(|a| a["source"] == source))
         .ok_or(StatusCode::NOT_FOUND)?;
-    let path = g.storage.artifact_root.join(id.as_str()).join(source);
+    let path = g.storage.artifact_root.join(id.as_str()).join(&source);
     let (file, hash) = tokio::task::spawn_blocking(move || {
         use std::io::Seek;
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "artifact is not a regular file",
+            ));
+        }
         let mut file = std::fs::File::open(path)?;
         let hash = result::sha256_reader(&mut file)?;
         file.rewind()?;

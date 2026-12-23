@@ -74,7 +74,7 @@ impl Location {
                 && m.allowed_regions.contains(&self.region)
                 && !m.files.is_empty()
                 && m.ctx_size > 0
-                && !m.quantization.is_empty()
+                && !m.quantization.trim().is_empty()
                 && m.backend_image_digest
                     .strip_prefix("sha256:")
                     .is_some_and(digest),
@@ -84,6 +84,7 @@ impl Location {
             m.files.iter().map(|p| &p.file).eq(&m.required_files),
             "incomplete weight inventory"
         );
+        let mut shards = BTreeMap::new();
         for p in &m.files {
             ensure!(
                 path(&p.repo)
@@ -101,7 +102,27 @@ impl Location {
                     && digest(&p.sha256),
                 "invalid file pin"
             );
+            // GGUF and safetensors convention: name-00001-of-00012.ext.
+            if let Some((head, tail)) = p.file.rsplit_once("-of-") {
+                if tail.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    let (prefix, n) = head.rsplit_once('-').context("invalid shard prefix")?;
+                    let (count, ext) = tail.split_once('.').context("invalid shard count")?;
+                    let n = n.parse::<usize>().context("invalid shard index")?;
+                    let count = count.parse::<usize>().context("invalid shard total")?;
+                    let (total, seen) = shards
+                        .entry((prefix, ext, &p.repo, &p.rev))
+                        .or_insert_with(|| (count, BTreeSet::new()));
+                    ensure!(
+                        *total == count && n > 0 && n <= count && seen.insert(n),
+                        "invalid or duplicate shard index"
+                    );
+                }
+            }
         }
+        ensure!(
+            shards.values().all(|(total, seen)| seen.len() == *total),
+            "incomplete sharded weight inventory"
+        );
         Ok(m)
     }
     pub async fn verify(&self, manifest: &Path) -> Result<()> {
@@ -347,5 +368,52 @@ mod tests {
         assert!(pvc.verify(&config).await.is_err());
         bucket.verify(&config).await.unwrap();
         fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn rejects_incomplete_sharded_manifest_and_blank_quantization() {
+        let rev = "a".repeat(40);
+        let sha = result::sha256_bytes(b"abc");
+        let incomplete = json!({
+            "files":[{"file":"model-00001-of-00002.gguf","repo":"owner/model","rev":rev,"size_bytes":3,"sha256":sha}],
+            "required_files":["model-00001-of-00002.gguf"],
+            "license_accepted":true,
+            "allowed_regions":["eu"],
+            "backend_image_digest":format!("sha256:{}","a".repeat(64)),
+            "ctx_size":32,
+            "vram_mib":0,
+            "quantization":"q4"
+        });
+        let mut canon = incomplete.clone();
+        canon.sort_all_objects();
+        let d = result::sha256_bytes(&serde_json::to_vec(&canon).unwrap());
+        let loc = Location {
+            root: PathBuf::from("/models"),
+            digest: d.clone(),
+            region: "eu".into(),
+        };
+        let bytes = serde_json::to_vec(&json!({"digest":d,"manifest":incomplete})).unwrap();
+        assert!(loc.parse(&bytes).is_err());
+
+        let blank_quant = json!({
+            "files":[{"file":"model.gguf","repo":"owner/model","rev":rev,"size_bytes":3,"sha256":sha}],
+            "required_files":["model.gguf"],
+            "license_accepted":true,
+            "allowed_regions":["eu"],
+            "backend_image_digest":format!("sha256:{}","a".repeat(64)),
+            "ctx_size":32,
+            "vram_mib":0,
+            "quantization":"   "
+        });
+        let mut canon2 = blank_quant.clone();
+        canon2.sort_all_objects();
+        let d2 = result::sha256_bytes(&serde_json::to_vec(&canon2).unwrap());
+        let loc2 = Location {
+            root: PathBuf::from("/models"),
+            digest: d2.clone(),
+            region: "eu".into(),
+        };
+        let bytes2 = serde_json::to_vec(&json!({"digest":d2,"manifest":blank_quant})).unwrap();
+        assert!(loc2.parse(&bytes2).is_err());
     }
 }

@@ -36,6 +36,8 @@ pub struct Snapshot {
     observations: BTreeMap<String, BTreeMap<Capability, Observation>>,
     pub last_used: Instant,
     pub draining: bool,
+    pub scaling_down: bool,
+    pub hub_idle_confirmed: bool,
     pub pod: Option<(Instant, bool)>,
     pub hinted: Option<Instant>,
     pub failed: Option<Instant>,
@@ -48,6 +50,8 @@ impl Default for Snapshot {
             observations: BTreeMap::new(),
             last_used: Instant::now(),
             draining: false,
+            scaling_down: false,
+            hub_idle_confirmed: false,
             pod: None,
             hinted: None,
             failed: None,
@@ -82,7 +86,7 @@ impl Snapshot {
         ) {
             return Decision::Unavailable;
         }
-        if self.draining {
+        if self.draining || self.scaling_down {
             return Decision::Cold;
         }
         match obs.health {
@@ -228,7 +232,7 @@ async fn observe(
     };
     let (eligible, epoch, already_verified) = {
         let s = b.snapshot.lock().unwrap();
-        let eligible = if s.draining {
+        let eligible = if s.draining || s.scaling_down {
             Err(ProviderHealth::Draining)
         } else if b.cfg.cluster.is_none() {
             Ok(())
@@ -294,7 +298,7 @@ async fn observe(
     let mut s = b.snapshot.lock().unwrap();
     if clear_verified {
         s.verified_epoch.remove(&(m.id.clone(), cap));
-    } else if verified_now && s.ready_epoch == epoch && !s.draining {
+    } else if verified_now && s.ready_epoch == epoch && !s.draining && !s.scaling_down {
         s.verified_epoch.insert((m.id.clone(), cap), epoch);
     }
     s.observations.entry(m.id.clone()).or_default().insert(

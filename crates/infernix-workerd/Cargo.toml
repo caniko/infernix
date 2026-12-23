@@ -31,4 +31,4 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 infernix-workload-testing = { version = "0.1.0", path = "../infernix-workload-testing" }
-tokio = { version = "1", features = ["fs", "net", "sync"] }
+tokio = { version = "1", features = ["fs", "net", "sync", "test-util"] }

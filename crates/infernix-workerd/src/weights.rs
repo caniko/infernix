@@ -9,6 +9,16 @@ use anyhow::ensure;
 use sha2::{Digest, Sha256};
 use tokio::fs::{self, File};
 
+struct InstallLock(std::fs::File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // A forked child can still hold the open file description until exec.
+        // Release the flock on every exit, including a failed shard check.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, ClapArgs)]
 pub struct Location {
     #[arg(long)]
@@ -190,6 +200,7 @@ impl Location {
         fs::create_dir_all(&self.root).await?;
         let lock = std::fs::File::create(self.root.join(format!(".{}.lock", self.digest)))?;
         lock.try_lock()?;
+        let _guard = InstallLock(lock);
         if target.try_exists()? {
             return self.check_dir(&target, &m).await;
         }

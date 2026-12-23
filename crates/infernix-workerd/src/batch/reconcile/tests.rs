@@ -714,6 +714,7 @@ async fn pre_claim_registered_and_admission_denied_complete_workers_back_off_unt
     sync(&g, &api, p, &mut backoff).await.unwrap();
     assert_eq!(backoff.consecutive_failures, 0);
     assert!(backoff.next_launch_at.is_none());
+    tokio::time::resume();
 
     // 4. Verify delivery into non-existent nested artifact_root creates and fsyncs all ancestors.
     let payload = b"ok";

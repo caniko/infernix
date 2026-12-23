@@ -105,46 +105,51 @@
     };
   };
 
-  configFile = (pkgs.formats.toml {}).generate "infernix-lb.toml" {
-    listen = {
-      inherit (cfg) host port;
-    };
-    request_timeout_secs = cfg.requestTimeoutSecs;
-    backends =
-      lib.mapAttrsToList (id: backend: {
-        inherit id;
-        base_url = backend.baseUrl;
-        health_url = backend.healthUrl;
-        inherit (backend) priority weight;
-        max_in_flight = backend.maxInFlight;
-        models =
-          lib.mapAttrsToList (modelId: model:
-            {
-              id = modelId;
-              inherit (model) name aliases capabilities;
-            }
-            // lib.optionalAttrs (model.revision != null) {
-              inherit (model) revision;
-            }
-            // lib.optionalAttrs (model.quantization != null) {
-              inherit (model) quantization;
-            }
-            // lib.optionalAttrs model.supportsVisionInput {
-              supports_vision_input = true;
-            }
-            // lib.optionalAttrs (model.pinnedProjectorSha256 != null) {
-              pinned_projector_sha256 = model.pinnedProjectorSha256;
-            }
-            // lib.optionalAttrs (model.embeddingDimensions != null) {
-              embedding_dimensions = model.embeddingDimensions;
-            }
-            // lib.optionalAttrs model.rerankSupported {
-              rerank_supported = true;
-            })
-          backend.models;
-      })
-      cfg.backends;
-  };
+  toml = pkgs.formats.toml {};
+  configFile = toml.generate "infernix-lb.toml" ({
+      listen = {
+        inherit (cfg) host port;
+      };
+      request_timeout_secs = cfg.requestTimeoutSecs;
+      backends =
+        (lib.mapAttrsToList (id: backend: {
+            inherit id;
+            base_url = backend.baseUrl;
+            health_url = backend.healthUrl;
+            inherit (backend) priority weight;
+            max_in_flight = backend.maxInFlight;
+            models =
+              lib.mapAttrsToList (modelId: model:
+                {
+                  id = modelId;
+                  inherit (model) name aliases capabilities;
+                }
+                // lib.optionalAttrs (model.revision != null) {
+                  inherit (model) revision;
+                }
+                // lib.optionalAttrs (model.quantization != null) {
+                  inherit (model) quantization;
+                }
+                // lib.optionalAttrs model.supportsVisionInput {
+                  supports_vision_input = true;
+                }
+                // lib.optionalAttrs (model.pinnedProjectorSha256 != null) {
+                  pinned_projector_sha256 = model.pinnedProjectorSha256;
+                }
+                // lib.optionalAttrs (model.embeddingDimensions != null) {
+                  embedding_dimensions = model.embeddingDimensions;
+                }
+                // lib.optionalAttrs model.rerankSupported {
+                  rerank_supported = true;
+                })
+              backend.models;
+          })
+          cfg.backends)
+        ++ lib.optionals (cfg.cluster != null) cfg.cluster.backends;
+    }
+    // lib.optionalAttrs (cfg.cluster != null) {
+      inherit (cfg.cluster) hub;
+    });
 in {
   options.services.infernix.loadBalancer = {
     enable = mkEnableOption "Infernix OpenAI-compatible model load balancer";
@@ -180,6 +185,21 @@ in {
       description = "Backend GPU hosts and their model capabilities.";
     };
 
+    cluster = mkOption {
+      default = null;
+      description = "Optional cluster-only TOML entries and runtime credentials for the Hub and serving endpoints.";
+      type = types.nullOr (types.submodule {
+        options = {
+          hub = mkOption {inherit (toml) type;};
+          backends = mkOption {type = types.listOf toml.type;};
+          credentials = mkOption {
+            type = types.attrsOf (types.strMatching "/run/[^[:space:]]+");
+            description = "Aliases to runtime paths. Reference URL credentials as credential:alias in the cluster configuration.";
+          };
+        };
+      });
+    };
+
     openFirewallInterfaces = mkOption {
       type = types.listOf types.str;
       default = [];
@@ -189,23 +209,31 @@ in {
   };
 
   config = mkIf cfg.enable {
-    assertions = lib.concatLists (
-      lib.mapAttrsToList (
-        backendId: backend:
-          lib.mapAttrsToList (modelId: model: {
-            assertion =
-              !(builtins.elem "vision" model.capabilities)
-              || (
-                model.supportsVisionInput
-                && model.pinnedProjectorSha256 != null
-                && builtins.match "[0-9a-fA-F]{64}" model.pinnedProjectorSha256 != null
-              );
-            message = "services.infernix.loadBalancer.backends.${backendId}.models.${modelId} declares capability \"vision\" without supportsVisionInput = true and a 64-hex pinnedProjectorSha256.";
-          })
-          backend.models
+    assertions =
+      lib.concatLists (
+        lib.mapAttrsToList (
+          backendId: backend:
+            lib.mapAttrsToList (modelId: model: {
+              assertion =
+                !(builtins.elem "vision" model.capabilities)
+                || (
+                  model.supportsVisionInput
+                  && model.pinnedProjectorSha256 != null
+                  && builtins.match "[0-9a-fA-F]{64}" model.pinnedProjectorSha256 != null
+                );
+              message = "services.infernix.loadBalancer.backends.${backendId}.models.${modelId} declares capability \"vision\" without supportsVisionInput = true and a 64-hex pinnedProjectorSha256.";
+            })
+            backend.models
+        )
+        cfg.backends
       )
-      cfg.backends
-    );
+      ++ lib.optional (cfg.cluster != null) {
+        assertion =
+          cfg.cluster.backends
+          != []
+          && lib.all (backend: backend ? cluster && (backend.priority or 0) > 30) cfg.cluster.backends;
+        message = "Cluster backends must specify a deployment and rank after local backends.";
+      };
 
     systemd.services.infernix-lb = {
       description = "Infernix OpenAI-compatible GPU load balancer";
@@ -214,6 +242,9 @@ in {
       wantedBy = ["multi-user.target"];
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/infernix-lb --config ${configFile}";
+        LoadCredential =
+          lib.optionals (cfg.cluster != null)
+          (lib.mapAttrsToList (name: path: "${name}:${path}") cfg.cluster.credentials);
         DynamicUser = true;
         Restart = "on-failure";
         RestartSec = 5;

@@ -76,7 +76,11 @@ async fn five_minute_bringup_and_stream_safe_idle_drain() {
     let state = AppState {
         client: Client::new(),
         backends: Arc::new(vec![b.clone()]),
-        hub: Some(Hub::sender(url, HeaderValue::from_static("Bearer user")).unwrap()),
+        hub: Some(Hub::sender(
+            url,
+            HeaderValue::from_static("Bearer user"),
+            Client::new(),
+        )),
     };
     let app = router(state.clone());
     let readiness = || {
@@ -286,8 +290,10 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
             "volumes":[{"name":"models","persistentVolumeClaim":{"claimName":"pvc"}}],
             "initContainers":[
                 {"image":d.verifier_image,"command":["infernix-workerd"],
+                 "env":[{"name":"INFERNIX_STORE_ORIGIN","valueFrom":{"secretKeyRef":{
+                     "name":"canix-inference-object-store-ca","key":"origin"}}}],
                  "args":["--config","/weights/manifest.json","init-weights","--root","/models",
-                     "--bucket-url","https://canix-inference-object-store.canix-inference.svc:3900",
+                     "--bucket-url","$(INFERNIX_STORE_ORIGIN)",
                      "--s3-credentials-file","/run/secrets/s3/credentials.json","--ca-cert","/run/secrets/s3-ca/ca.crt",
                      "--bucket","weights","--region",d.region,"--digest",d.manifest_digest],
                  "volumeMounts":[rw_mount]},
@@ -344,11 +350,19 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
             ),
             (
                 "/initContainers/0/args/6",
-                json!(format!("{WEIGHTS_ORIGIN}@evil.test")),
+                json!("$(INFERNIX_STORE_ORIGIN)@evil.test"),
             ),
             (
                 "/initContainers/0/args/6",
-                json!(format!("{WEIGHTS_ORIGIN}/redirect")),
+                json!("$(INFERNIX_STORE_ORIGIN)/redirect"),
+            ),
+            (
+                "/initContainers/0/env/0/valueFrom/secretKeyRef/name",
+                json!("different-ca"),
+            ),
+            (
+                "/initContainers/0/env",
+                json!([{"name":"INFERNIX_STORE_ORIGIN","value":"https://other.invalid"}]),
             ),
             ("/initContainers/0/args/10", json!("/tmp/untrusted.crt")),
             ("/initContainers/0/args/12", json!("staging")),
@@ -392,6 +406,7 @@ async fn closed_sender_reports_no_backend_but_warm_alternative_still_serves() {
         client: Client::new(),
         backends: Arc::new(vec![cold.clone()]),
         hub: Some(Arc::new(Hub {
+            client: Client::new(),
             url: url.clone(),
             token: HeaderValue::from_static("Bearer user"),
             tx,
@@ -464,7 +479,11 @@ async fn status_error_leaves_unobserved_and_rejected_429_wake_preserves_drain() 
     let state = AppState {
         client: Client::new(),
         backends: Arc::new(vec![b.clone()]),
-        hub: Some(Hub::sender(url, HeaderValue::from_static("Bearer user")).unwrap()),
+        hub: Some(Hub::sender(
+            url,
+            HeaderValue::from_static("Bearer user"),
+            Client::new(),
+        )),
     };
     health::refresh(&state, &state.client).await;
     let resp = router(state.clone())
@@ -575,7 +594,11 @@ async fn scale_down_blocks_streaming_admission_and_equal_priority_warm_preempts_
         release: tokio::sync::Notify::new(),
         replicas: AtomicUsize::new(1),
     });
-    let hub = Hub::sender(url.clone(), HeaderValue::from_static("Bearer user")).unwrap();
+    let hub = Hub::sender(
+        url.clone(),
+        HeaderValue::from_static("Bearer user"),
+        Client::new(),
+    );
     let state = AppState {
         client: Client::new(),
         backends: Arc::new(vec![b.clone()]),

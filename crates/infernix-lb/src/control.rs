@@ -11,6 +11,7 @@ use tokio::{sync::mpsc, time::Instant};
 #[derive(Debug, Deserialize)]
 pub struct HubConfig {
     url: String,
+    ca: Option<PathBuf>,
     // One listener per delegated principal. No proxy-supplied identity headers.
     delegated_token_file: PathBuf,
     controller_token_file: PathBuf,
@@ -33,6 +34,45 @@ fn pinned(s: &str) -> bool {
     s.split_once("@sha256:")
         .is_some_and(|(image, d)| !image.is_empty() && digest(d))
 }
+
+// Keep standalone TOML usable without embedding cluster URLs in Nix outputs.
+pub(super) fn resolve_endpoints(config: &mut Config) -> Result<()> {
+    fn resolve(value: &mut String) -> Result<()> {
+        if let Some(name) = value.strip_prefix("credential:") {
+            ensure!(
+                !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+                "invalid endpoint credential name"
+            );
+            let dir = std::env::var_os("CREDENTIALS_DIRECTORY")
+                .context("missing service credentials directory")?;
+            let text = std::fs::read_to_string(PathBuf::from(dir).join(name))?;
+            let url = reqwest::Url::parse(text.trim())?;
+            ensure!(
+                matches!(url.scheme(), "https" | "http")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.query().is_none(),
+                "invalid endpoint credential"
+            );
+            *value = text.trim().to_owned();
+        }
+        Ok(())
+    }
+
+    if let Some(hub) = &mut config.hub {
+        resolve(&mut hub.url)?;
+        resolve(&mut hub.kubernetes.server)?;
+    }
+    for backend in &mut config.backends {
+        if backend.cluster.is_some() {
+            resolve(&mut backend.base_url)?;
+            resolve(&mut backend.health_url)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let mut ids = BTreeSet::new();
     let mut deployments = BTreeSet::new();
@@ -103,6 +143,7 @@ struct Hint {
     key: Value,
 }
 pub struct Hub {
+    client: Client,
     url: String,
     token: HeaderValue,
     tx: mpsc::Sender<Hint>,
@@ -131,11 +172,18 @@ impl Hub {
             "need separate controller and delegated credentials over HTTPS"
         );
         let url = format!("{}/v1/inference", config.url.trim_end_matches('/'));
-        let hub = Self::sender(url.clone(), token)?;
-        let client = Client::builder()
+        let mut builder = Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(2))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = config.ca {
+            let pem = std::fs::read(path)?;
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+        }
+        let client = builder.build()?;
+        let hub = Self::sender(url.clone(), token, client.clone());
         let backends = backends.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -224,13 +272,10 @@ impl Hub {
         });
         Ok(hub)
     }
-    fn sender(url: String, token: HeaderValue) -> Result<Arc<Self>> {
+    fn sender(url: String, token: HeaderValue, client: Client) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<Hint>(64);
-        let client = Client::builder()
-            .timeout(Duration::from_secs(2))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         let hub = Arc::new(Self {
+            client: client.clone(),
             url: url.clone(),
             token: token.clone(),
             tx,
@@ -257,7 +302,7 @@ impl Hub {
                 }
             }
         });
-        Ok(hub)
+        hub
     }
     pub fn hint(
         &self,
@@ -292,14 +337,15 @@ impl Hub {
     }
     pub async fn permit(
         &self,
-        client: &Client,
         b: &Backend,
         d: &Deployment,
         m: &ModelConfig,
         cap: Capability,
     ) -> Access {
-        let Ok(response) = client
+        let Ok(response) = self
+            .client
             .post(format!("{}/permit", self.url))
+            .timeout(Duration::from_millis(1200))
             .header(header::AUTHORIZATION, &self.token)
             .json(&target(b, m, cap))
             .send()
@@ -457,7 +503,6 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
     }
     model && served_count == 1
 }
-const WEIGHTS_ORIGIN: &str = "https://canix-inference-object-store.canix-inference.svc:3900";
 
 fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
     if init.get("restartPolicy").is_some()
@@ -467,17 +512,17 @@ fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
     {
         return false;
     }
-    if let Some(env) = init.get("env") {
-        if !env.as_array().is_some_and(|vars| {
-            vars.iter().all(|v| {
-                !matches!(
-                    v["name"].as_str(),
-                    Some("HF_TOKEN" | "HUGGING_FACE_HUB_TOKEN")
-                )
-            })
-        }) {
-            return false;
-        }
+    // Kubernetes expands the argument from the same trusted Secret as the CA.
+    // No literal override, second binding, envFrom or alternate secret is admitted.
+    if init["env"]
+        != json!([{
+            "name": "INFERNIX_STORE_ORIGIN",
+            "valueFrom": {"secretKeyRef": {
+                "name": "canix-inference-object-store-ca", "key": "origin"
+            }}
+        }])
+    {
+        return false;
     }
     let Some(args) = init["args"].as_array() else {
         return false;
@@ -490,7 +535,7 @@ fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
         "--root",
         "/models",
         "--bucket-url",
-        WEIGHTS_ORIGIN,
+        "$(INFERNIX_STORE_ORIGIN)",
         "--s3-credentials-file",
         "/run/secrets/s3/credentials.json",
         "--ca-cert",

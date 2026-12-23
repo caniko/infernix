@@ -130,8 +130,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let config_text = std::fs::read_to_string(&args.config)
         .with_context(|| format!("read config {}", args.config.display()))?;
-    let config: Config = toml::from_str(&config_text)
+    let mut config: Config = toml::from_str(&config_text)
         .with_context(|| format!("parse config {}", args.config.display()))?;
+    control::resolve_endpoints(&mut config)?;
     let addr: SocketAddr = format!("{}:{}", config.listen.host, config.listen.port)
         .parse()
         .context("parse listen address")?;

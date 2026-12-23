@@ -45,6 +45,15 @@ fn origin(raw: &str) -> Result<Url> {
 impl StoreArgs {
     pub fn open(&self, bucket: &str, region: &str) -> Result<Source> {
         let endpoint = origin(&self.bucket_url)?;
+        if let Some(origin) = std::env::var_os("INFERNIX_STORE_ORIGIN") {
+            ensure!(
+                origin == self.bucket_url.as_str()
+                    && endpoint.host_str()
+                        == Some("canix-inference-object-store.canix-inference.svc")
+                    && endpoint.port() == Some(3900),
+                "unexpected in-cluster object store"
+            );
+        }
         let Credentials {
             access_key,
             secret_key,

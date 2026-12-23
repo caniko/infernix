@@ -230,7 +230,7 @@ async fn observe(
     cap: Capability,
 ) {
     let access = match (&b.cfg.cluster, &state.hub) {
-        (Some(d), Some(hub)) => hub.permit(liveness_client, b, d, m, cap).await,
+        (Some(d), Some(hub)) => hub.permit(b, d, m, cap).await,
         (Some(_), None) => Access::Unavailable,
         (None, _) => Access::Granted,
     };

@@ -28,6 +28,8 @@ use crate::{
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PgError {
+    #[error("NoTls requires a Unix socket or literal loopback address; use a local mTLS proxy")]
+    RemotePlaintext,
     #[error(transparent)]
     Database(#[from] tokio_postgres::Error),
     #[error(transparent)]
@@ -49,7 +51,20 @@ pub struct WorkloadClient {
 impl WorkloadClient {
     /// Connect with a libpq-style URL or `key=value` connection string.
     pub async fn connect(config: &str) -> PgResult<Self> {
-        let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
+        let config: tokio_postgres::Config = config.parse()?;
+        if (config.get_hosts().is_empty() && config.get_hostaddrs().is_empty())
+            || config.get_hosts().iter().any(|host| match host {
+                tokio_postgres::config::Host::Tcp(host) => !host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(path) => !path.is_absolute(),
+            })
+            || config.get_hostaddrs().iter().any(|ip| !ip.is_loopback())
+        {
+            return Err(PgError::RemotePlaintext);
+        }
+        let (client, connection) = config.connect(NoTls).await?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
                 tracing::warn!(%error, "workload PostgreSQL connection closed");

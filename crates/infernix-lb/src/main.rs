@@ -1,3 +1,8 @@
+mod control;
+mod health;
+use control::{Deployment, Hub, HubConfig};
+use health::{Decision, Snapshot};
+use std::sync::Mutex;
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -39,6 +44,7 @@ struct Config {
     #[serde(default)]
     request_timeout_secs: Option<u64>,
     backends: Vec<BackendConfig>,
+    hub: Option<HubConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +65,7 @@ struct BackendConfig {
     #[serde(default = "default_max_in_flight")]
     max_in_flight: usize,
     models: Vec<ModelConfig>,
+    cluster: Option<Deployment>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -69,17 +76,29 @@ struct ModelConfig {
     aliases: Vec<String>,
     #[serde(default)]
     capabilities: BTreeSet<Capability>,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    quantization: String,
+    #[serde(default)]
+    supports_vision_input: bool,
+    pinned_projector_sha256: Option<String>,
+    embedding_dimensions: Option<u32>,
+    #[serde(default)]
+    rerank_supported: bool,
 }
 
 struct Backend {
     cfg: BackendConfig,
     in_flight: AtomicUsize,
+    snapshot: Mutex<Snapshot>,
 }
 
 #[derive(Clone)]
 struct AppState {
     client: Client,
     backends: Arc<Vec<Arc<Backend>>>,
+    hub: Option<Arc<Hub>>,
 }
 
 struct SelectedBackend {
@@ -118,10 +137,12 @@ async fn main() -> Result<()> {
         .context("parse listen address")?;
     let timeout = Duration::from_secs(config.request_timeout_secs.unwrap_or(300));
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .context("build reqwest client")?;
-    let backends = Arc::new(
+    control::validate(&config)?;
+    let backends: Arc<Vec<_>> = Arc::new(
         config
             .backends
             .into_iter()
@@ -129,26 +150,39 @@ async fn main() -> Result<()> {
                 Arc::new(Backend {
                     cfg,
                     in_flight: AtomicUsize::new(0),
+                    snapshot: Mutex::default(),
                 })
             })
             .collect(),
     );
 
-    let state = AppState { client, backends };
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v1/models", get(models))
-        .route("/v1/embeddings", post(embeddings))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/rerank", post(rerank))
-        .with_state(state);
-
+    let hub = config
+        .hub
+        .map(|cfg| Hub::start(cfg, &backends))
+        .transpose()?;
+    let state = AppState {
+        client,
+        backends,
+        hub,
+    };
+    health::start(&state)?;
+    let app = router(state);
     let listener = TcpListener::bind(addr).await?;
     info!("infernix-lb listening on {addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/models", get(models))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/rerank", post(rerank))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -159,11 +193,19 @@ async fn healthz() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
 }
 
-async fn models(State(state): State<AppState>) -> impl IntoResponse {
+async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut ids = BTreeSet::new();
     for backend in state.backends.iter() {
-        if backend_healthy(&state.client, backend).await {
-            for model in &backend.cfg.models {
+        let snapshot = backend.snapshot.lock().unwrap();
+        for model in &backend.cfg.models {
+            if model
+                .capabilities
+                .iter()
+                .any(|&cap| snapshot.decision(model, cap) == Decision::Ready)
+            {
                 ids.insert(model.id.clone());
                 ids.insert(model.name.clone());
                 ids.extend(model.aliases.iter().cloned());
@@ -179,13 +221,32 @@ async fn models(State(state): State<AppState>) -> impl IntoResponse {
             "owned_by": "infernix"
         })).collect::<Vec<_>>()
     }))
+    .into_response()
 }
 
-async fn embeddings(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    state.hub.as_ref().is_none_or(|hub| hub.authorized(headers))
+}
+
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     retrying_buffered_json(state, body, Capability::Embeddings, "/v1/embeddings").await
 }
 
-async fn rerank(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn rerank(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     retrying_buffered_json(state, body, Capability::Rerank, "/v1/rerank").await
 }
 
@@ -200,17 +261,24 @@ async fn retrying_buffered_json(
         Err(response) => return *response,
     };
 
-    let mut exclusions = Vec::new();
+    let mut outcome = Outcome::default();
     let mut attempted = BTreeSet::new();
     for attempt in 0..2 {
-        match select_backend(&state, &requested, capability, &attempted, &mut exclusions).await {
+        match select_backend(
+            &state,
+            &requested,
+            &body,
+            capability,
+            &attempted,
+            &mut outcome,
+        ) {
             Some(selected) => {
                 attempted.insert(selected.backend.cfg.id.clone());
                 let _guard = selected.guard;
                 rewrite_model(&mut body, &selected.model_name);
                 let response =
                     forward_json_buffered(&state.client, &selected.backend, path, &body).await;
-                if response.status().is_success() || attempt == 1 || !retryable(response.status()) {
+                if attempt == 1 || !retryable(response.status()) || no_retry(response.headers()) {
                     return response;
                 }
                 warn!(
@@ -224,26 +292,36 @@ async fn retrying_buffered_json(
         }
     }
 
-    service_unavailable(&requested, exclusions)
+    outcome.response()
 }
 
-async fn chat_completions(State(state): State<AppState>, Json(mut body): Json<Value>) -> Response {
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let requested = match requested_model(&body) {
         Ok(model) => model,
         Err(response) => return *response,
     };
-    let mut exclusions = Vec::new();
-    let attempted = BTreeSet::new();
+    let mut outcome = Outcome::default();
+    let capability = if has_image(&body) {
+        Capability::Vision
+    } else {
+        Capability::Chat
+    };
     let Some(selected) = select_backend(
         &state,
         &requested,
-        Capability::Chat,
-        &attempted,
-        &mut exclusions,
-    )
-    .await
-    else {
-        return service_unavailable(&requested, exclusions);
+        &body,
+        capability,
+        &BTreeSet::new(),
+        &mut outcome,
+    ) else {
+        return outcome.response();
     };
     let guard = selected.guard;
     rewrite_model(&mut body, &selected.model_name);
@@ -269,93 +347,104 @@ async fn chat_completions(State(state): State<AppState>, Json(mut body): Json<Va
     }
 }
 
-async fn select_backend(
+fn has_image(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(has_image),
+        Value::Object(map) => map.iter().any(|(key, v)| {
+            matches!(
+                key.as_str(),
+                "image" | "images" | "image_url" | "input_image" | "image_data" | "pixel_values"
+            ) || (key == "type" && v.as_str().is_some_and(|s| s.contains("image")))
+                || has_image(v)
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    denied: bool,
+    allowed: bool,
+    warming: bool,
+}
+impl Outcome {
+    fn response(self) -> Response {
+        if self.denied && !self.allowed {
+            StatusCode::FORBIDDEN.into_response()
+        } else {
+            service_unavailable(self.warming)
+        }
+    }
+}
+fn select_backend(
     state: &AppState,
-    requested_model: &str,
+    requested: &str,
+    body: &Value,
     capability: Capability,
     attempted: &BTreeSet<String>,
-    exclusions: &mut Vec<Value>,
+    outcome: &mut Outcome,
 ) -> Option<SelectedBackend> {
     let mut candidates = Vec::new();
     for backend in state.backends.iter() {
         if attempted.contains(&backend.cfg.id) {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "already-attempted"
-            }));
             continue;
         }
-
-        let Some(model) = backend.cfg.models.iter().find(|model| {
-            model_matches(model, requested_model) && model.capabilities.contains(&capability)
-        }) else {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "model-or-capability-mismatch"
-            }));
+        let Some(model) = backend
+            .cfg
+            .models
+            .iter()
+            .find(|m| model_matches(m, requested))
+        else {
             continue;
         };
-
-        let in_flight = backend.in_flight.load(Ordering::SeqCst);
-        if in_flight >= backend.cfg.max_in_flight {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "max-in-flight",
-                "in_flight": in_flight,
-                "max_in_flight": backend.cfg.max_in_flight
-            }));
+        if !model.accepts(capability, body) {
+            outcome.denied = true;
             continue;
         }
-
-        if !backend_healthy(&state.client, backend).await {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "unhealthy-or-disabled"
-            }));
-            continue;
+        let snapshot = backend.snapshot.lock().unwrap();
+        match snapshot.decision(model, capability) {
+            Decision::Denied => outcome.denied = true,
+            Decision::Unavailable => {}
+            Decision::Cold | Decision::Ready => {
+                outcome.allowed = true;
+                candidates.push((
+                    backend.cfg.priority,
+                    backend.in_flight.load(Ordering::SeqCst),
+                    std::cmp::Reverse(backend.cfg.weight),
+                    backend,
+                    model,
+                ));
+            }
         }
-
-        candidates.push((
-            backend.cfg.priority,
-            in_flight,
-            std::cmp::Reverse(backend.cfg.weight),
-            backend,
-            model,
-        ));
     }
-
-    candidates.sort_by_key(|(priority, in_flight, weight, _, _)| (*priority, *in_flight, *weight));
-    // The load above only pre-filters; a concurrent request may have taken the
-    // last slot during the health check, so the reservation itself is the gate.
+    candidates.sort_by_key(|(priority, n, weight, _, _)| (*priority, *n, *weight));
     for (_, _, _, backend, model) in candidates {
+        // Reservation and the transition to draining share one linearization point.
+        let mut snapshot = backend.snapshot.lock().unwrap();
+        match snapshot.decision(model, capability) {
+            Decision::Ready => {}
+            Decision::Cold => {
+                // Wake at most the preferred cold target. Never incur a
+                // lower-priority startup cost when a preferred route is warm.
+                outcome.warming = outcome.warming
+                    || state
+                        .hub
+                        .as_ref()
+                        .is_some_and(|hub| hub.hint(backend, model, capability, &mut snapshot));
+                continue;
+            }
+            Decision::Denied | Decision::Unavailable => continue,
+        }
         if let Some(guard) = try_reserve_in_flight(backend) {
+            snapshot.last_used = tokio::time::Instant::now();
             return Some(SelectedBackend {
                 backend: Arc::clone(backend),
                 model_name: model.name.clone(),
                 guard,
             });
         }
-        exclusions.push(json!({
-            "backend": backend.cfg.id,
-            "reason": "max-in-flight",
-            "max_in_flight": backend.cfg.max_in_flight
-        }));
     }
     None
-}
-
-async fn backend_healthy(client: &Client, backend: &Backend) -> bool {
-    match client.get(&backend.cfg.health_url).send().await {
-        Ok(response) if response.status().is_success() => true,
-        Ok(response) => {
-            debug!(backend = backend.cfg.id, status = %response.status(), "backend unhealthy");
-            false
-        }
-        Err(error) => {
-            debug!(backend = backend.cfg.id, %error, "backend health request failed");
-            false
-        }
-    }
 }
 
 async fn forward_json_buffered(
@@ -430,24 +519,32 @@ async fn buffered_response(response: reqwest::Response) -> Response {
             *out.headers_mut() = headers;
             out
         }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": {
-                    "message": format!("backend response read failed: {error}"),
-                    "type": "backend_error"
-                }
-            })),
-        )
-            .into_response(),
+        Err(error) => {
+            let mut out = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": {
+                        "message": format!("backend response read failed: {error}"),
+                        "type": "backend_error"
+                    }
+                })),
+            )
+                .into_response();
+            if no_retry(&headers) {
+                out.headers_mut()
+                    .insert("x-should-retry", HeaderValue::from_static("false"));
+            }
+            out
+        }
     }
 }
 
 fn filtered_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if name == header::CONTENT_TYPE || name == header::CACHE_CONTROL {
-            out.insert(name, value.clone());
+        if name == header::CONTENT_TYPE || name == header::CACHE_CONTROL || name == "x-should-retry"
+        {
+            out.append(name, value.clone());
         }
     }
     if !out.contains_key(header::CONTENT_TYPE) {
@@ -510,16 +607,23 @@ fn retryable(status: StatusCode) -> bool {
     )
 }
 
-fn service_unavailable(model: &str, exclusions: Vec<Value>) -> Response {
+fn no_retry(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-should-retry")
+        .iter()
+        .any(|v| v.as_bytes().eq_ignore_ascii_case(b"false"))
+}
+
+fn service_unavailable(warming: bool) -> Response {
+    let (kind, message) = if warming {
+        ("model_warming", "Model is warming")
+    } else {
+        ("no_backend", "No healthy backend")
+    };
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "error": {
-                "message": format!("no healthy backend available for model `{model}`"),
-                "type": "no_backend",
-                "exclusions": exclusions
-            }
-        })),
+        [("x-should-retry", "false")],
+        Json(json!({"error":{"type":kind,"message":message}})),
     )
         .into_response()
 }
@@ -547,6 +651,12 @@ mod tests {
             name: "qwen3-embedding-8b".to_string(),
             aliases: vec!["qwen3-embedding".to_string()],
             capabilities: BTreeSet::from([Capability::Embeddings]),
+            revision: String::new(),
+            quantization: String::new(),
+            supports_vision_input: false,
+            pinned_projector_sha256: None,
+            embedding_dimensions: Some(1),
+            rerank_supported: false,
         }
     }
 
@@ -581,6 +691,9 @@ mod tests {
     }
 
     async fn mock_rerank(State(state): State<MockBackend>, Json(body): Json<Value>) -> Response {
+        if body["query"] == "infernix probe" {
+            return Json(json!({"results":[{"index":0,"relevance_score":1.0}]})).into_response();
+        }
         state.requests.lock().await.push(body);
         if state.delay_millis != 0 {
             tokio::time::sleep(Duration::from_millis(state.delay_millis)).await;
@@ -614,6 +727,10 @@ mod tests {
         };
         let app = Router::new()
             .route("/healthz", get(mock_healthz))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"jina-reranker-v3"}]})) }),
+            )
             .route("/v1/rerank", post(mock_rerank))
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -634,8 +751,10 @@ mod tests {
                 weight: 1,
                 max_in_flight: 1,
                 models: vec![model],
+                cluster: None,
             },
             in_flight: AtomicUsize::new(0),
+            snapshot: std::sync::Mutex::default(),
         })
     }
 
@@ -645,6 +764,12 @@ mod tests {
             name: name.to_string(),
             aliases: vec!["rerank".to_string()],
             capabilities: BTreeSet::from([Capability::Rerank]),
+            revision: String::new(),
+            quantization: String::new(),
+            supports_vision_input: false,
+            pinned_projector_sha256: None,
+            embedding_dimensions: None,
+            rerank_supported: true,
         }
     }
 
@@ -678,6 +803,7 @@ mod tests {
     async fn rerank_rewrites_only_exact_declared_model() {
         let (base_url, requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -686,6 +812,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -706,12 +833,14 @@ mod tests {
         let (bad_url, bad_requests) = spawn_mock_backend(StatusCode::SERVICE_UNAVAILABLE).await;
         let (good_url, good_requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![
                 test_backend("atlas", bad_url, 10, rerank_model("jina-reranker-v3")),
                 test_backend("nomad", good_url, 20, rerank_model("jina-reranker-v3")),
             ]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -732,6 +861,7 @@ mod tests {
             spawn_mock_backend_with_health(StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK, 0)
                 .await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -740,6 +870,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -760,12 +891,14 @@ mod tests {
                 .await;
         let (fallback_url, fallback_requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![
                 test_backend("atlas", primary_url, 10, rerank_model("jina-reranker-v3")),
                 test_backend("nomad", fallback_url, 20, rerank_model("jina-reranker-v3")),
             ]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -789,6 +922,7 @@ mod tests {
             .build()
             .unwrap();
         let state = AppState {
+            hub: None,
             client,
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -797,6 +931,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -814,6 +949,7 @@ mod tests {
     async fn rerank_mismatch_returns_exclusion_without_substitution() {
         let (base_url, requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -822,6 +958,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,

@@ -724,6 +724,25 @@ async fn duplicate_adapter_profiles_are_rejected() {
 }
 
 #[tokio::test]
+async fn successful_once_process_does_not_override_a_failed_task() {
+    let cluster = TestCluster::start();
+    let (database, client) = fresh_ledger(&cluster).await.unwrap();
+    let fixture = Fixture::new("once-error", cluster.connection_string(&database));
+    let adapter = fixture.write_adapter("failed.sh", "#!/bin/sh\ncat >/dev/null\nexit 42\n");
+    let config = fixture.write_config(&adapter);
+    let mut spec = job("failed-once");
+    spec.max_attempts = 1;
+    client.enqueue(&spec).await.unwrap();
+
+    let output = fixture.run_once(&config).await;
+    assert_eq!(output.status.code(), Some(0));
+    let status = client.status(&spec.id).await.unwrap().unwrap();
+    assert_eq!(status.state, JobState::Failed);
+    assert!(status.result.is_none());
+    assert!(status.error.unwrap().contains("42"));
+}
+
+#[tokio::test]
 async fn a_job_without_a_served_profile_fails_invalid_input() {
     let cluster = TestCluster::start();
     let (database, client) = fresh_ledger(&cluster).await.unwrap();

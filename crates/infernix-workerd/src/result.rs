@@ -386,13 +386,29 @@ fn resolve_in_staging(
 }
 
 pub fn sha256_file(path: &Path) -> std::result::Result<String, ValidationError> {
-    let bytes = std::fs::read(path).map_err(|_| ValidationError::Unreadable)?;
-    Ok(sha256_bytes(&bytes))
+    let mut file = std::fs::File::open(path).map_err(|_| ValidationError::Unreadable)?;
+    sha256_reader(&mut file).map_err(|_| ValidationError::Unreadable)
+}
+
+pub fn sha256_reader(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(finish_hash(hash));
+        }
+        hash.update(&buf[..n]);
+    }
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    finish_hash(hasher)
+}
+
+pub fn finish_hash(hasher: Sha256) -> String {
     hasher
         .finalize()
         .iter()

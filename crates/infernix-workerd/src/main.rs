@@ -5,8 +5,10 @@
 //! result, and delivers staged artifacts to the hub only after the fenced
 //! completion was accepted.
 
+mod batch;
 mod delivery;
 mod result;
+mod weights;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -91,6 +93,26 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum CommandKind {
+    /// Reconcile the PostgreSQL ledger into one-shot cluster Jobs.
+    Controller,
+    /// Publish an immutable weight set to an in-region bucket mount.
+    HydrateWeights {
+        #[command(flatten)]
+        location: weights::Location,
+        #[arg(long, conflicts_with = "token_file")]
+        mirror: Option<PathBuf>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
+    /// Copy an already-published set from a bucket mount to a fresh RWO replica.
+    InitWeights {
+        #[command(flatten)]
+        location: weights::Location,
+        #[arg(long)]
+        bucket: PathBuf,
+    },
+    /// Verify the marker and all shards offline on the read-only serving mount.
+    VerifyWeights(weights::Location),
     /// Create or upgrade the durable workload tables.
     Migrate,
     /// Claim and execute work until stopped.
@@ -146,6 +168,8 @@ struct Config {
 
 #[derive(Clone, Debug, Deserialize)]
 struct WorkerConfig {
+    #[serde(skip)]
+    cluster: bool,
     id: String,
     #[serde(default)]
     boot_id: Option<String>,
@@ -333,7 +357,40 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = load_config(&args.config)?;
+    match args.command {
+        CommandKind::Controller => return batch::run(&args.config).await,
+        CommandKind::HydrateWeights {
+            location,
+            mirror,
+            token_file,
+        } => {
+            let source = if let Some(root) = mirror {
+                weights::Source::Mirror(root)
+            } else {
+                let client = reqwest::Client::builder()
+                    .https_only(true)
+                    .connect_timeout(StdDuration::from_secs(10))
+                    .read_timeout(StdDuration::from_secs(60))
+                    .build()?;
+                weights::Source::Hub(client, token_file.map(std::fs::read_to_string).transpose()?)
+            };
+            return location.install(&args.config, source).await;
+        }
+        CommandKind::InitWeights { location, bucket } => {
+            return location
+                .install(&args.config, weights::Source::Bucket(bucket))
+                .await;
+        }
+        CommandKind::VerifyWeights(location) => return location.verify(&args.config).await,
+        _ => {}
+    }
+    let text = std::fs::read_to_string(&args.config)
+        .with_context(|| format!("read worker config {}", args.config.display()))?;
+    let mut config = toml::from_str(&text)
+        .with_context(|| format!("parse worker config {}", args.config.display()))?;
+    if let CommandKind::Worker { once: true } = args.command {
+        batch::configure_worker(&mut config, text.as_bytes()).await?;
+    }
     validate_config(&config)?;
     let client = connect(&config).await?;
 
@@ -344,13 +401,11 @@ async fn main() -> Result<()> {
         CommandKind::Enqueue(args) => enqueue(&client, args).await,
         CommandKind::Status { job_id } => status(&client, &job_id).await,
         CommandKind::Cancel { job_id } => cancel(&client, &job_id).await,
+        CommandKind::Controller
+        | CommandKind::HydrateWeights { .. }
+        | CommandKind::InitWeights { .. }
+        | CommandKind::VerifyWeights(_) => unreachable!(),
     }
-}
-
-fn load_config(path: &PathBuf) -> Result<Config> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read worker config {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parse worker config {}", path.display()))
 }
 
 fn validate_config(config: &Config) -> Result<()> {
@@ -1421,6 +1476,17 @@ async fn run_adapter(
         }
     }
     command.envs(&adapter.environment);
+    if config.worker.cluster {
+        command
+            .env_remove(&config.database_url_env)
+            .env_remove(&config.worker.hub_token_file_env)
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1")
+            .env("HF_DATASETS_OFFLINE", "1")
+            .env_remove("HF_TOKEN")
+            .env_remove("HUGGING_FACE_HUB_TOKEN");
+    }
     if adapter.delivery_mode == DeliveryMode::PackOutput {
         if let Some(token_env) = &adapter.hub_token_file_env {
             command.env("INFERNIX_PACK_WORKER_TOKEN_FILE_ENV", token_env);
@@ -1871,6 +1937,14 @@ async fn finish_success(
     let job_id = lease.job_id.clone();
     let validated = if adapter.artifacts {
         match validate_result(&output.stdout, staging) {
+            Ok(validated)
+                if config.worker.cluster
+                    && (validated.artifacts.is_empty()
+                        || validated.value["validation"]["state"] == "fail") =>
+            {
+                fail_for_adapter(client, adapter, lease, "invalid_result:batch_output").await?;
+                bail!("batch adapter produced no valid artifacts");
+            }
             Ok(validated) => Some(validated),
             Err(error) => {
                 let reason = format!("invalid_result:{}", error.code());
@@ -1886,6 +1960,23 @@ async fn finish_success(
     };
 
     let stored = match &validated {
+        Some(validated) if config.worker.cluster => {
+            // The ledger may outlive this pod and its node. Persist every
+            // output and directory entry before committing the verdict.
+            for artifact in &validated.artifacts {
+                tokio::fs::File::open(&artifact.path)
+                    .await?
+                    .sync_all()
+                    .await?;
+                for dir in artifact.path.ancestors().skip(1) {
+                    if !dir.starts_with(&config.worker.staging_root) {
+                        break;
+                    }
+                    tokio::fs::File::open(dir).await?.sync_all().await?;
+                }
+            }
+            validated.value.clone()
+        }
         Some(validated) => match adapter.delivery_mode {
             DeliveryMode::Generations => {
                 let (hub_url, generation) = delivery_coordinates(config, &job.payload)?;
@@ -1949,6 +2040,11 @@ async fn finish_success(
         return Ok(());
     }
 
+    // The CPU controller resumes delivery from this attempt's durable volume.
+    // It may already be the only live process when the next instruction runs.
+    if config.worker.cluster {
+        return Ok(());
+    }
     if let Some(validated) = &validated {
         if *shutdown.borrow() {
             return Ok(());

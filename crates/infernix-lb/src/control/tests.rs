@@ -1,0 +1,325 @@
+use super::*;
+use crate::health;
+use axum::{body::to_bytes, http::Request};
+use std::sync::atomic::AtomicBool;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct Cluster {
+    replicas: AtomicUsize,
+    ready: AtomicBool,
+    patches: Mutex<Vec<u8>>,
+}
+impl Scale for Cluster {
+    async fn status(&self, _: &Deployment) -> Result<Status> {
+        Ok(Status {
+            replicas: self.replicas.load(Ordering::SeqCst) as u64,
+            ready: self.ready.load(Ordering::SeqCst),
+            version: "1".into(),
+        })
+    }
+    async fn patch(&self, _: &Deployment, _: &str, n: u8) -> Result<()> {
+        self.patches.lock().unwrap().push(n);
+        self.replicas.store(n.into(), Ordering::SeqCst);
+        Ok(())
+    }
+}
+async fn serve(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+fn backend(url: &str) -> Arc<Backend> {
+    let cfg:BackendConfig=serde_json::from_value(json!({"id":"cloud","base_url":url,"health_url":format!("{url}/health"),"cluster":{
+        "name":"models","manifest_digest":"c".repeat(64),"backend_kind":"llama-server","gpu_feature":"cpu","region":"eu","image":format!("test@sha256:{}","d".repeat(64)),"verifier_image":"init"},
+        "models":[{"id":"m","name":"m","capabilities":["chat"],"revision":"r","quantization":"q4"}]})).unwrap();
+    Arc::new(Backend {
+        cfg,
+        in_flight: AtomicUsize::new(0),
+        snapshot: Mutex::default(),
+    })
+}
+fn request(token: &str) -> Request<Body> {
+    Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", token)
+        .body(Body::from(
+            json!({"model":"m","messages":[{"role":"user","content":"secret"}],"stream":true})
+                .to_string(),
+        ))
+        .unwrap()
+}
+#[tokio::test]
+async fn five_minute_bringup_and_stream_safe_idle_drain() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let wrong = Arc::new(AtomicBool::new(true));
+    let rev = wrong.clone();
+    let url=serve(Router::new().route("/permit",post(||async{Json(json!({"manifestDigest":"c".repeat(64),"backendImageDigest":format!("sha256:{}","d".repeat(64)),"validForMs":60000,"region":"eu","gpu_feature":"cpu","backend_kind":"llama-server","revision":"r","quantization":"q4"}))}))
+        .route("/wakes",post(move |Json(v):Json<Value>|async move {tx.send(v).await.unwrap();StatusCode::ACCEPTED}))
+        .route("/health",get(||async{StatusCode::OK}))
+        .route("/v1/models",get(move ||async move{Json(json!({"data":[{"id":"m","revision":if rev.load(Ordering::SeqCst){"old"}else{"r"}}]}))}))
+        .route("/v1/chat/completions",post(move |headers:HeaderMap,Json(v):Json<Value>|async move{
+            assert!(headers.get("authorization").is_none());
+            if v["stream"]==true {count.fetch_add(1,Ordering::SeqCst);return ([("x-should-retry","false")],"data: token\n\n").into_response();}
+            Json(json!({"choices":[{"message":{"content":"ok"}}]})).into_response()
+        }))).await;
+    let b = backend(&url);
+    let d = b.cfg.cluster.as_ref().unwrap();
+    let cluster = Cluster::default();
+    let state = AppState {
+        client: Client::new(),
+        backends: Arc::new(vec![b.clone()]),
+        hub: Some(Hub::sender(url, HeaderValue::from_static("Bearer user")).unwrap()),
+    };
+    let app = router(state.clone());
+    let client = Client::new();
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    health::refresh(&state, &client).await;
+    assert_eq!(
+        app.clone()
+            .oneshot(request("Bearer bad"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert!(rx.try_recv().is_err());
+    let endpoint = format!("{}/v1/chat/completions", serve(app.clone()).await);
+    let mut times = futures_util::future::join_all((0..20).map(|_| {
+        let client=&client;
+        let endpoint=&endpoint;
+        async move {
+            let t = std::time::Instant::now();
+            let response=client.post(endpoint).bearer_auth("user").json(&json!({"model":"m","messages":[{"role":"user","content":"secret"}],"stream":true})).send().await.unwrap();
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let bytes=response.bytes().await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error":{"type":"model_warming","message":"Model is warming"}})
+            );
+            t.elapsed()
+        }
+    }))
+    .await;
+    times.sort();
+    eprintln!("20 cold requests p95 {:?}", times[18]);
+    assert!(times[18] <= Duration::from_millis(150));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"providerId":"cloud","modelId":"m","revision":"r","capability":"chat"})
+    );
+    let mut w = Pending {
+        id: "wake".into(),
+        provider_id: "cloud".into(),
+        model_id: "m".into(),
+        revision: "r".into(),
+        manifest_digest: d.manifest_digest.clone(),
+        remaining_ms: 600000,
+        capability: Capability::Chat,
+    };
+    reconcile(&cluster, &b, d, Some(&w)).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::time::resume();
+    w.remaining_ms = 300000;
+    cluster.ready.store(true, Ordering::SeqCst);
+    reconcile(&cluster, &b, d, Some(&w)).await.unwrap();
+    health::refresh(&state, &client).await;
+    assert_eq!(
+        app.clone()
+            .oneshot(request("Bearer user"))
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    wrong.store(false, Ordering::SeqCst);
+    health::refresh(&state, &client).await;
+    assert_eq!(
+        reconcile(&cluster, &b, d, Some(&w)).await.unwrap(),
+        Some(("wake", true))
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(
+        app.clone()
+            .oneshot(request("Bearer user"))
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    tokio::time::resume();
+    assert!(rx.try_recv().is_err());
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    health::refresh(&state, &client).await;
+    let stream = app.oneshot(request("Bearer user")).await.unwrap();
+    assert_eq!(stream.status(), 200);
+    assert_eq!(stream.headers()["x-should-retry"], "false");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(b.in_flight.load(Ordering::SeqCst), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(901)).await;
+    for _ in 0..2 {
+        reconcile(&cluster, &b, d, None).await.unwrap();
+    }
+    assert!(b.snapshot.lock().unwrap().draining);
+    assert_eq!(*cluster.patches.lock().unwrap(), [1]);
+    reconcile(&cluster, &b, d, Some(&w)).await.unwrap();
+    assert!(!b.snapshot.lock().unwrap().draining);
+    tokio::time::advance(Duration::from_secs(901)).await;
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(
+        to_bytes(stream.into_body(), 4096).await.unwrap(),
+        "data: token\n\n"
+    );
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(*cluster.patches.lock().unwrap(), [1, 0]);
+}
+#[tokio::test]
+async fn explicit_no_retry_stops_both_buffered_routes() {
+    for (cap, path) in [
+        (Capability::Embeddings, "/v1/embeddings"),
+        (Capability::Rerank, "/v1/rerank"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let url=serve(Router::new().route("/health",get(||async{StatusCode::OK})).route("/v1/models",get(||async{Json(json!({"data":[{"id":"m","revision":"r"}]}))}))
+            .route(path,post(move |Json(v):Json<Value>|async move{
+                if v["query"]=="infernix probe"||v["input"]=="infernix probe"{return Json(json!({"results":[{"index":0,"relevance_score":1}],"data":[{"embedding":[1]}]})).into_response()}
+                n.fetch_add(1,Ordering::SeqCst);(StatusCode::SERVICE_UNAVAILABLE,[("x-should-retry","false")],"cold").into_response()
+            }))).await;
+        let backends = ["a", "b"].map(|id| {
+            let mut b = backend(&url);
+            let c = &mut Arc::get_mut(&mut b).unwrap().cfg;
+            c.cluster = None;
+            c.id = id.into();
+            c.models[0].capabilities = BTreeSet::from([cap]);
+            c.models[0].embedding_dimensions = Some(1);
+            c.models[0].rerank_supported = true;
+            b
+        });
+        let state = AppState {
+            client: Client::new(),
+            backends: Arc::new(backends.into()),
+            hub: None,
+        };
+        health::refresh(&state, &Client::new()).await;
+        let response =
+            retrying_buffered_json(state, json!({"model":"m","input":"hi"}), cap, path).await;
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+#[test]
+fn chat_never_authorizes_images_or_different_weights() {
+    let b = backend("http://localhost");
+    let m = &b.cfg.models[0];
+    for v in [
+        json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:..."}}]}]}),
+        json!({"quantization":"q8"}),
+        json!({"revision":"new"}),
+    ] {
+        assert!(!m.accepts(Capability::Chat, &v));
+    }
+}
+
+#[test]
+fn serving_requires_the_verified_read_only_digest_for_each_tier() {
+    let mut b = backend("http://localhost");
+    let d = Arc::get_mut(&mut b).unwrap().cfg.cluster.as_mut().unwrap();
+    let mount = json!({"name":"models","mountPath":"/models","readOnly":true});
+    let root = format!("/models/{}", d.manifest_digest);
+    for (backend, tier, limits) in [
+        ("llama-server", "cpu", json!({})),
+        ("llama-server", "gpu-amd", json!({"amd.com/gpu":"1"})),
+        ("vllm", "gpu-nvidia", json!({"nvidia.com/gpu":"1"})),
+    ] {
+        d.backend_kind = backend.into();
+        d.gpu_feature = tier.into();
+        let args = if backend == "vllm" {
+            json!(["serve", root])
+        } else {
+            json!(["-m", format!("{root}/model.gguf")])
+        };
+        let spec = json!({
+            "nodeSelector":{"topology.kubernetes.io/region":d.region},
+            "volumes":[{"name":"models","persistentVolumeClaim":{"claimName":"pvc"}}],
+            "initContainers":[{"image":d.verifier_image,"command":["infernix-workerd"],
+                "args":["--config","/weights/manifest.json","verify-weights","--root","/models","--digest",d.manifest_digest,"--region",d.region],
+                "volumeMounts":[mount]}],
+            "containers":[{"image":d.image,"args":args,"volumeMounts":[mount],"readinessProbe":{"httpGet":{"path":"/health","port":8080}},
+                "resources":{"limits":limits},"env":[{"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"}]}]
+        });
+        assert!(verified_template(&spec, d));
+        for (path, bad) in [
+            (
+                "/containers/0/args",
+                json!(["--model", "repo/main", "--cache", root]),
+            ),
+            (
+                "/containers/0/args",
+                json!(["--model", root, "--trust-remote-code"]),
+            ),
+            ("/containers/0/volumeMounts/0/readOnly", json!(false)),
+            ("/initContainers/0/args/6", json!("different")),
+            ("/containers/0/env/0/value", json!("0")),
+        ] {
+            let mut mutated = spec.clone();
+            *mutated.pointer_mut(path).unwrap() = bad;
+            assert!(!verified_template(&mutated, d), "{tier} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn closed_sender_reports_no_backend_but_warm_alternative_still_serves() {
+    let url = serve(Router::new()
+        .route("/permit",post(||async{Json(json!({
+            "manifestDigest":"c".repeat(64),"backendImageDigest":format!("sha256:{}","d".repeat(64)),
+            "validForMs":60000,"region":"eu","gpu_feature":"cpu","backend_kind":"llama-server","revision":"r","quantization":"q4"
+        }))}))
+        .route("/health",get(||async{StatusCode::OK}))
+        .route("/v1/models",get(||async{Json(json!({"data":[{"id":"m","revision":"r"}]}))}))
+        .route("/v1/chat/completions",post(||async{Json(json!({"choices":[{"message":{"content":"served"}}]}))}))).await;
+    let cold = backend(&url);
+    cold.snapshot.lock().unwrap().pod_status(false);
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let mut state = AppState {
+        client: Client::new(),
+        backends: Arc::new(vec![cold.clone()]),
+        hub: Some(Arc::new(Hub {
+            url: url.clone(),
+            token: HeaderValue::from_static("Bearer user"),
+            tx,
+        })),
+    };
+    health::refresh(&state, &state.client).await;
+    let unavailable = router(state.clone())
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(unavailable.headers()["x-should-retry"], "false");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(unavailable.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "no_backend");
+    let mut warm = backend(&url);
+    let cfg = &mut Arc::get_mut(&mut warm).unwrap().cfg;
+    cfg.id = "local".into();
+    cfg.cluster = None;
+    cfg.priority = 200;
+    state.backends = Arc::new(vec![cold, warm]);
+    health::refresh(&state, &state.client).await;
+    let ok = router(state).oneshot(request("Bearer user")).await.unwrap();
+    assert_eq!(ok.status(), 200);
+}

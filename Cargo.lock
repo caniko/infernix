@@ -863,6 +863,7 @@ name = "infernix-workerd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "clap",
  "infernix-workload",
@@ -873,6 +874,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -883,8 +885,10 @@ dependencies = [
 name = "infernix-workload"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "infernix-workload-testing",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",

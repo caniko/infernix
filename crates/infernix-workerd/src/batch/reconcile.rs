@@ -1,0 +1,241 @@
+use super::*;
+use std::future::IntoFuture;
+#[cfg(test)]
+mod tests;
+
+pub async fn run(path: &Path) -> Result<()> {
+    let cfg: Controller = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(
+        cfg.listen.ip().is_loopback(),
+        "serve the batch gateway behind a local TLS terminator"
+    );
+    let mut names = BTreeSet::new();
+    for p in &cfg.profiles {
+        p.validate()?;
+        ensure!(names.insert(&p.name), "duplicate placement profile");
+    }
+    ensure!(
+        cfg.storage
+            .proxy_image
+            .split_once("@sha256:")
+            .is_some_and(|(_, d)| digest(d)),
+        "unpinned proxy"
+    );
+    ensure!(
+        cfg.principals
+            .iter()
+            .all(|p| label(&p.owner) && digest(&p.token_sha256)),
+        "invalid principal"
+    );
+    let api = Api::new(cfg.kubernetes)?;
+    let db = WorkloadClient::connect(&std::env::var(default_database_url_env())?).await?;
+    // Session-scoped leader lock. Loss of this connection also stops all scheduling reads.
+    let leader: bool = db
+        .raw()
+        .query_one("select pg_try_advisory_lock(192014, 3)", &[])
+        .await?
+        .get(0);
+    ensure!(leader, "another batch controller owns this ledger");
+    let g = Arc::new(Gateway {
+        db,
+        profiles: cfg.profiles,
+        principals: cfg.principals,
+        storage: cfg.storage,
+    });
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    tokio::select! {
+        result=axum::serve(listener,router(g.clone())).into_future()=>result?,
+        result=reaper(&g.db)=>result?,
+        result=schedule(&g,&api)=>result?,
+        result=deliveries(&g)=>result?,
+    }
+    Ok(())
+}
+async fn reaper(db: &WorkloadClient) -> Result<()> {
+    let mut tick = interval(StdDuration::from_secs(5));
+    loop {
+        tick.tick().await;
+        db.reap_expired().await?;
+    }
+}
+async fn schedule(g: &Gateway, api: &Api) -> Result<()> {
+    let mut tick = interval(StdDuration::from_secs(3));
+    loop {
+        tick.tick().await;
+        for profile in &g.profiles {
+            if let Err(error) = sync(g, api, profile).await {
+                warn!(%error,profile=profile.name,"capacity reconciliation failed");
+            }
+        }
+    }
+}
+trait Jobs {
+    async fn list(&self, profile: &str) -> Result<Vec<Value>>;
+    async fn launch(&self, job: Value) -> Result<()>;
+    async fn remove(&self, name: &str, uid: &str) -> Result<()>;
+}
+impl Jobs for Api {
+    async fn list(&self, profile: &str) -> Result<Vec<Value>> {
+        #[derive(Deserialize)]
+        struct List {
+            items: Vec<Value>,
+        }
+        Ok(self
+            .request(Method::GET, "batch", "jobs")?
+            .query(&[(
+                "labelSelector",
+                format!(
+                    "app.kubernetes.io/managed-by=infernix-workerd,infernix.io/profile={profile}"
+                ),
+            )])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<List>()
+            .await?
+            .items)
+    }
+    async fn launch(&self, job: Value) -> Result<()> {
+        self.request(Method::POST, "batch", "jobs")?
+            .json(&job)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+    async fn remove(&self, name: &str, uid: &str) -> Result<()> {
+        self.request(Method::DELETE, "batch", &format!("jobs/{name}"))?
+            .json(&json!({"propagationPolicy":"Foreground","preconditions":{"uid":uid}}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+}
+async fn sync(g: &Gateway, api: &impl Jobs, profile: &Profile) -> Result<()> {
+    let mut live = 0;
+    let mut starting = 0;
+    for job in api.list(&profile.name).await? {
+        let name = job["metadata"]["name"]
+            .as_str()
+            .context("missing job name")?;
+        ensure!(name.starts_with("infx-") && label(name), "foreign job");
+        // A terminal pod is only a cleanup hint. Never UPDATE a job verdict here.
+        let terminal = job["status"]["conditions"]
+            .as_array()
+            .is_some_and(|conditions| {
+                conditions.iter().any(|c| {
+                    c["status"] == "True" && (c["type"] == "Complete" || c["type"] == "Failed")
+                })
+            });
+        let occupied =
+            g.db.raw()
+                .query_opt(
+                    "select 1 from infernix_workload_jobs where lease_owner=$1
+             and (state='leased' or (state='succeeded' and delivered_at is null)) limit 1",
+                    &[&name],
+                )
+                .await?
+                .is_some();
+        if terminal {
+            if !occupied && job["metadata"]["deletionTimestamp"].is_null() {
+                api.remove(
+                    name,
+                    job["metadata"]["uid"].as_str().context("missing job UID")?,
+                )
+                .await?;
+                g.db.raw()
+                    .execute(
+                        "delete from infernix_workload_workers where id=$1",
+                        &[&name],
+                    )
+                    .await?;
+            }
+        } else {
+            live += 1;
+            if !occupied {
+                starting += 1;
+            }
+        }
+    }
+    let due: i64 = g.db.raw().query_one(
+        "select count(*) from infernix_workload_jobs where workload=$1 and queue=$2 and requirements=$3
+         and state='pending' and cancel_requested_at is null and attempts<max_attempts
+         and (not_before is null or not_before<=now())",
+        &[&profile.workload, &profile.queue, &profile.requirements().into_iter().collect::<Vec<_>>()],
+    ).await?.get(0);
+    let count = (due as usize)
+        .saturating_sub(starting)
+        .min(profile.max_workers.saturating_sub(live));
+    for _ in 0..count {
+        api.launch(profile.job(&g.storage)).await?;
+    }
+    Ok(())
+}
+async fn deliveries(g: &Gateway) -> Result<()> {
+    let mut tick = interval(StdDuration::from_secs(5));
+    loop {
+        tick.tick().await;
+        let rows =
+            g.db.raw()
+                .query(
+                    "select id,lease_owner from infernix_workload_jobs
+             where state='succeeded' and delivered_at is null and 'lane-c'=any(requirements)",
+                    &[],
+                )
+                .await?;
+        for row in rows {
+            let id = JobId::new(row.get::<_, String>(0))?;
+            let worker = WorkerId::new(row.get::<_, String>(1))?;
+            if let Err(error) = deliver(g, &id, &worker).await {
+                warn!(%error,job=id.as_str(),"retained delivery pending");
+            }
+        }
+    }
+}
+async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
+    let status = g.db.status(id).await?.context("job disappeared")?;
+    ensure!(
+        status.state == JobState::Succeeded && status.delivered_at.is_none(),
+        "no fenced completion"
+    );
+    let staging = g
+        .storage
+        .staging_root
+        .join(id.as_str())
+        .join(status.attempts.to_string());
+    let dest = g.storage.artifact_root.join(id.as_str());
+    let value = status.result.context("missing result")?;
+    let source = staging.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let artifacts = result::retained_artifacts(&value, &source)
+            .map_err(|e| anyhow!("bad retained output: {}", e.code()))?;
+        ensure!(!artifacts.is_empty(), "empty batch output");
+        std::fs::create_dir_all(&dest)?;
+        for artifact in artifacts {
+            let target = dest.join(&artifact.source);
+            if target.try_exists()? {
+                ensure!(
+                    result::sha256_file(&target).ok().as_ref() == Some(&artifact.sha256),
+                    "conflicting delivered output"
+                );
+                continue;
+            }
+            let tmp = dest.join(format!(".{}.part", artifact.source));
+            std::fs::copy(&artifact.path, &tmp)?;
+            ensure!(
+                result::sha256_file(&tmp).ok().as_ref() == Some(&artifact.sha256),
+                "artifact changed during delivery"
+            );
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(tmp, target)?;
+        }
+        std::fs::File::open(dest)?.sync_all()?;
+        Ok(())
+    })
+    .await??;
+    if g.db.mark_delivered(id, worker).await? {
+        remove_staging(&staging);
+    }
+    Ok(())
+}

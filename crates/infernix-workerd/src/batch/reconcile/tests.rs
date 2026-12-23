@@ -1,0 +1,245 @@
+use super::*;
+use infernix_workload_testing::{TestCluster, fresh_database};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Capacity(Mutex<Vec<Value>>);
+impl Jobs for Capacity {
+    async fn list(&self, _: &str) -> Result<Vec<Value>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    async fn launch(&self, mut job: Value) -> Result<()> {
+        job["metadata"]["uid"] = json!("test");
+        self.0.lock().unwrap().push(job);
+        Ok(())
+    }
+    async fn remove(&self, name: &str, _: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|j| j["metadata"]["name"] != name);
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn reject_remote_and_mixed_no_tls_hosts() {
+    for url in [
+        "postgresql://db.invalid/work",
+        "host=127.0.0.1,192.0.2.1",
+        "host=127.0.0.1 hostaddr=192.0.2.1",
+        "postgresql://[2001:db8::1]/db",
+    ] {
+        assert!(
+            matches!(
+                WorkloadClient::connect(url).await,
+                Err(infernix_workload::postgres::PgError::RemotePlaintext)
+            ),
+            "{url}"
+        );
+    }
+}
+#[tokio::test]
+async fn pg_owns_eviction_retry_and_retained_delivery() {
+    let cluster = TestCluster::start();
+    let db = fresh_database(&cluster).await.unwrap();
+    let mut profile = Profile {
+        name: "edit".into(),
+        workload: "vagrant".into(),
+        queue: "gpu".into(),
+        vendor: "gpu-amd".into(),
+        min_vram_mib: 8192,
+        region: "eu".into(),
+        image: format!("edit@sha256:{}", "a".repeat(64)),
+        manifest_digest: "b".repeat(64),
+        config_map: "edit".into(),
+        config_sha256: "d".repeat(64),
+        max_workers: 2,
+        max_attempts: 2,
+        weight_storage_gib: 10,
+        deadline_seconds: 900,
+    };
+    let storage = Storage {
+        staging_pvc: "stage".into(),
+        bucket_pvc: "bucket".into(),
+        inputs_pvc: "inputs".into(),
+        ledger_secret: "db".into(),
+        proxy_secret: "proxy".into(),
+        proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
+        staging_root: cluster.root().join("stage"),
+        artifact_root: cluster.root().join("outputs"),
+    };
+    for (vendor, resource) in [
+        ("cpu", None),
+        ("gpu-nvidia", Some("nvidia.com/gpu")),
+        ("gpu-amd", Some("amd.com/gpu")),
+    ] {
+        profile.vendor = vendor.into();
+        profile.min_vram_mib = if resource.is_some() { 8192 } else { 0 };
+        profile.validate().unwrap();
+        let job = profile.job(&storage);
+        assert_eq!(job["apiVersion"], "batch/v1");
+        assert_eq!(job["spec"]["backoffLimit"], 0);
+        assert_eq!(job["spec"]["parallelism"], 1);
+        let spec = &job["spec"]["template"]["spec"];
+        assert_eq!(spec["initContainers"][0]["args"][2], "init-weights");
+        let worker = &spec["containers"][0];
+        assert_eq!(
+            worker["args"],
+            json!(["--config", "/weights/worker.toml", "worker", "--once"])
+        );
+        if let Some(key) = resource {
+            assert_eq!(worker["resources"]["limits"][key], 1);
+            assert_eq!(worker["resources"]["requests"][key], 1);
+        } else {
+            assert_eq!(worker["resources"], json!({}));
+        }
+    }
+    let principals = ["alice", "bob"].map(|owner| Principal {
+        owner: owner.into(),
+        token_sha256: result::sha256_bytes(owner.as_bytes()),
+        profiles: ["edit".into()].into(),
+        inputs: BTreeSet::new(),
+    });
+    let g = Arc::new(Gateway {
+        db: db.clone(),
+        profiles: vec![profile],
+        principals: principals.into(),
+        storage,
+    });
+    let p = &g.profiles[0];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/jobs", listener.local_addr().unwrap());
+    let app = router(g.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let put = |seed: u64| {
+        http.post(&url)
+            .bearer_auth("alice")
+            .json(&json!({"profile":"edit","parameters":{"steps":1},"seed":seed,"inputs":[]}))
+            .send()
+    };
+    let first = put(1).await.unwrap();
+    assert_eq!(first.status(), 202);
+    let id = first.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        put(1).await.unwrap().json::<Value>().await.unwrap()["id"],
+        id
+    );
+    let second = put(2).await.unwrap().json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for owner in ["bob", "alice"] {
+        let r = http
+            .post(format!("{url}/{second}/cancel"))
+            .bearer_auth(owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), if owner == "bob" { 404 } else { 200 });
+    }
+    assert_eq!(
+        http.get(format!("{url}/{id}"))
+            .bearer_auth("bob")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let id = JobId::new(id).unwrap();
+    let api = Capacity::default();
+    sync(&g, &api, p).await.unwrap();
+    sync(&g, &api, p).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    let claim = || async {
+        let name = api.0.lock().unwrap()[0]["metadata"]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let w = WorkerProfile {
+            id: WorkerId::new(name).unwrap(),
+            boot_id: Uuid::new_v4().to_string(),
+            capabilities: p.requirements(),
+            concurrency: 1,
+            drained: false,
+        };
+        db.register_worker(&w).await.unwrap();
+        db.claim(
+            &w.id,
+            &w.boot_id,
+            &w.capabilities.iter().cloned().collect::<Vec<_>>(),
+            &[(p.workload.clone(), p.queue.clone())],
+            Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .lease
+    };
+    let old = claim().await;
+    // Even a clean exit from --once, which logs task errors, is not a verdict.
+    let finished = || {
+        api.0.lock().unwrap()[0]["status"] =
+            json!({"conditions":[{"type":"Complete","status":"True"}]});
+    };
+    finished();
+    sync(&g, &api, p).await.unwrap();
+    assert_eq!(
+        db.status(&id).await.unwrap().unwrap().state,
+        JobState::Leased
+    );
+    db.raw().execute("update infernix_workload_jobs set lease_expires_at=now()-interval '1 second' where state='leased'",&[]).await.unwrap();
+    db.reap_expired().await.unwrap();
+    assert_eq!(
+        db.status(&id).await.unwrap().unwrap().state,
+        JobState::Pending
+    );
+    sync(&g, &api, p).await.unwrap();
+    let lease = claim().await;
+    assert_eq!(lease.attempt, 2);
+    assert_ne!(old.worker_id, lease.worker_id);
+    assert!(!db.complete(&old, &json!({})).await.unwrap());
+    let path = g.storage.staging_root.join(id.as_str()).join("2");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("out"), b"abc").unwrap();
+    let value = json!({"artifacts":[{"source":"output","path":"out","size":3,"sha256":result::sha256_bytes(b"abc"),"mime":"text/plain"}],"contentFingerprint":"a".repeat(64),"cacheHit":false,"validation":{"state":"ok","findings":[]},"telemetry":{"peakVramBytes":1,"peakRssBytes":1,"gpuSeconds":1,"cpuSeconds":0,"maxTempC":null,"maxPowerW":null,"device":"amd","backend":"rocm"}});
+    assert!(db.complete(&lease, &value).await.unwrap());
+    finished();
+    sync(&g, &api, p).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    let dest = g.storage.artifact_root.join(id.as_str());
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("output"), b"abc").unwrap();
+    deliver(&g, &id, &lease.worker_id).await.unwrap();
+    sync(&g, &api, p).await.unwrap();
+    assert!(api.0.lock().unwrap().is_empty());
+    let item = format!("{url}/{}/artifacts/output", id.as_str());
+    assert_eq!(
+        http.get(&item)
+            .bearer_auth("bob")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(item)
+            .bearer_auth("alice")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "abc"
+    );
+    let s = db.status(&id).await.unwrap().unwrap();
+    assert_eq!(s.attempts, 2);
+    assert!(s.delivered_at.is_some());
+    server.abort();
+}

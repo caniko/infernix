@@ -1,0 +1,321 @@
+//! Hydration alone has upstream access. Bucket and PVC are separate mounts;
+//! publication requires same-filesystem atomic rename within the destination.
+use super::*;
+use anyhow::ensure;
+use sha2::{Digest, Sha256};
+use tokio::fs::{self, File};
+
+#[derive(Debug, ClapArgs)]
+pub struct Location {
+    #[arg(long)]
+    pub root: PathBuf,
+    #[arg(long)]
+    pub digest: String,
+    #[arg(long)]
+    pub region: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recipe {
+    digest: String,
+    manifest: Manifest,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    files: Vec<Pin>,
+    required_files: BTreeSet<String>,
+    license_accepted: bool,
+    allowed_regions: BTreeSet<String>,
+    backend_image_digest: String,
+    ctx_size: u32,
+    vram_mib: u32,
+    quantization: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    repo: String,
+    rev: String,
+    file: String,
+    size_bytes: u64,
+    sha256: String,
+}
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+pub fn digest(s: &str) -> bool {
+    hex(s, 64)
+}
+fn path(s: &str) -> bool {
+    s.split('/').all(|c| {
+        !matches!(c, "" | "." | "..")
+            && c.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    })
+}
+impl Location {
+    fn parse(&self, bytes: &[u8]) -> Result<Manifest> {
+        let envelope: Recipe = serde_json::from_slice(bytes)?;
+        let mut canonical: Value = serde_json::from_slice(bytes)?;
+        canonical.sort_all_objects();
+        ensure!(
+            digest(&self.digest)
+                && self.digest == envelope.digest
+                && result::sha256_bytes(&serde_json::to_vec(&canonical["manifest"])?)
+                    == self.digest,
+            "unexpected manifest digest"
+        );
+        let m = envelope.manifest;
+        ensure!(
+            m.license_accepted
+                && m.allowed_regions.contains(&self.region)
+                && !m.files.is_empty()
+                && m.ctx_size > 0
+                && !m.quantization.is_empty()
+                && m.backend_image_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(digest),
+            "invalid model policy"
+        );
+        ensure!(
+            m.files.iter().map(|p| &p.file).eq(&m.required_files),
+            "incomplete weight inventory"
+        );
+        for p in &m.files {
+            ensure!(
+                path(&p.repo)
+                    && p.repo.matches('/').count() == 1
+                    && !p.repo.ends_with("/main")
+                    && hex(&p.rev, 40)
+                    && path(&p.file)
+                    && p.file != "COMPLETE.json"
+                    && p.size_bytes > 0
+                    && digest(&p.sha256),
+                "invalid file pin"
+            );
+        }
+        Ok(m)
+    }
+    pub async fn verify(&self, manifest: &Path) -> Result<()> {
+        let bytes = fs::read(manifest).await?;
+        let m = self.parse(&bytes)?;
+        self.check_dir(&self.root.join(&self.digest), &m).await
+    }
+    pub async fn verify_worker(&self, manifest: &Path, image: &str, vram: u32) -> Result<()> {
+        let m = self.parse(&fs::read(manifest).await?)?;
+        ensure!(
+            image
+                .split_once('@')
+                .is_some_and(|(_, d)| d == m.backend_image_digest)
+                && m.vram_mib <= vram,
+            "worker resources or image do not match manifest"
+        );
+        self.check_dir(&self.root.join(&self.digest), &m).await
+    }
+    async fn check_dir(&self, dir: &Path, m: &Manifest) -> Result<()> {
+        self.parse(&fs::read(dir.join("COMPLETE.json")).await?)?;
+        let mut buf = vec![0; 256 * 1024];
+        for p in &m.files {
+            copy_checked(dir, p, None, &mut buf).await?;
+        }
+        Ok(())
+    }
+    pub async fn install(&self, manifest: &Path, source: Source) -> Result<()> {
+        let bytes = fs::read(manifest).await?;
+        let m = self.parse(&bytes)?;
+        let target = self.root.join(&self.digest);
+        fs::create_dir_all(&self.root).await?;
+        let lock = std::fs::File::create(self.root.join(format!(".{}.lock", self.digest)))?;
+        lock.try_lock()?;
+        if target.try_exists()? {
+            return self.check_dir(&target, &m).await;
+        }
+        let upstream = if let Source::Bucket(bucket) = &source {
+            let dir = bucket.join(&self.digest);
+            self.parse(&fs::read(dir.join("COMPLETE.json")).await?)?;
+            Some(dir)
+        } else {
+            None
+        };
+        let staging = self.root.join(format!(".{}.partial", self.digest));
+        if staging.try_exists()? {
+            fs::remove_dir_all(&staging).await?;
+        }
+        fs::create_dir(&staging).await?;
+        let mut buf = vec![0; 256 * 1024];
+        for pin in &m.files {
+            let dest = staging.join(&pin.file);
+            fs::create_dir_all(dest.parent().context("missing weight directory")?).await?;
+            let mut out = File::create_new(&dest).await?;
+            match &source {
+                Source::Bucket(_) => {
+                    copy_checked(
+                        upstream.as_ref().context("missing bucket")?,
+                        pin,
+                        Some(&mut out),
+                        &mut buf,
+                    )
+                    .await?
+                }
+                Source::Mirror(root) => {
+                    copy_checked(
+                        &root.join(&pin.repo).join(&pin.rev),
+                        pin,
+                        Some(&mut out),
+                        &mut buf,
+                    )
+                    .await?
+                }
+                Source::Hub(client, token) => {
+                    let url = format!(
+                        "https://huggingface.co/{}/resolve/{}/{}",
+                        pin.repo, pin.rev, pin.file
+                    );
+                    let mut request = client.get(url);
+                    if let Some(token) = token {
+                        request = request.bearer_auth(token.trim());
+                    }
+                    let mut response = request.send().await?.error_for_status()?;
+                    let mut sha = Sha256::new();
+                    let mut size = 0;
+                    while let Some(chunk) = response.chunk().await? {
+                        size += chunk.len() as u64;
+                        ensure!(size <= pin.size_bytes, "oversized shard");
+                        sha.update(&chunk);
+                        out.write_all(&chunk).await?;
+                    }
+                    check_hash(pin, size, sha)?;
+                }
+            }
+            out.flush().await?;
+            out.sync_all().await?;
+        }
+        let mut marker = File::create_new(staging.join("COMPLETE.json")).await?;
+        marker.write_all(&bytes).await?;
+        marker.flush().await?;
+        marker.sync_all().await?;
+        File::open(&staging).await?.sync_all().await?;
+        fs::rename(staging, &target).await?;
+        File::open(&self.root).await?.sync_all().await?;
+        Ok(())
+    }
+}
+pub enum Source {
+    Bucket(PathBuf),
+    Mirror(PathBuf),
+    Hub(reqwest::Client, Option<String>),
+}
+fn check_hash(pin: &Pin, size: u64, hash: Sha256) -> Result<()> {
+    ensure!(
+        size == pin.size_bytes && result::finish_hash(hash) == pin.sha256,
+        "invalid size or sha256 for {}",
+        pin.file
+    );
+    Ok(())
+}
+async fn copy_checked(
+    dir: &Path,
+    pin: &Pin,
+    mut out: Option<&mut File>,
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut file = dir.to_owned();
+    for component in pin.file.split('/') {
+        file.push(component);
+        ensure!(
+            !fs::symlink_metadata(&file).await?.is_symlink(),
+            "symlink in model inventory"
+        );
+    }
+    let mut input = File::open(file).await?;
+    let meta = input.metadata().await?;
+    ensure!(
+        meta.is_file() && meta.len() == pin.size_bytes,
+        "incorrect shard size"
+    );
+    let mut sha = Sha256::new();
+    let mut size = 0;
+    loop {
+        let n = input.read(buf).await?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        ensure!(size <= pin.size_bytes, "shard changed");
+        sha.update(&buf[..n]);
+        if let Some(dst) = &mut out {
+            dst.write_all(&buf[..n]).await?;
+        }
+    }
+    check_hash(pin, size, sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn missing_or_corrupt_shard_never_publishes_and_previous_digest_survives() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let rev = "a".repeat(40);
+        let mirror = root.join("source");
+        let files = mirror.join("owner/model").join(&rev);
+        fs::create_dir_all(&files).await.unwrap();
+        let pins:Vec<_>=["a.gguf","b.gguf"].iter().map(|f|json!({"file":f,"repo":"owner/model","rev":rev,"size_bytes":3,"sha256":result::sha256_bytes(b"abc")})).collect();
+        let manifest = json!({"files":pins,"required_files":["a.gguf","b.gguf"],"license_accepted":true,"allowed_regions":["eu"],"backend_image_digest":format!("sha256:{}","a".repeat(64)),"ctx_size":32,"vram_mib":0,"quantization":"q4"});
+        let digest = result::sha256_bytes(&serde_json::to_vec(&manifest).unwrap());
+        let config = root.join("config.json");
+        fs::write(
+            &config,
+            json!({"digest":digest,"manifest":manifest}).to_string(),
+        )
+        .await
+        .unwrap();
+        let bucket = Location {
+            root: root.join("bucket"),
+            digest: digest.clone(),
+            region: "eu".into(),
+        };
+        let pvc = Location {
+            root: root.join("pvc"),
+            digest: digest.clone(),
+            region: "eu".into(),
+        };
+        fs::write(files.join("a.gguf"), "abc").await.unwrap();
+        assert!(
+            bucket
+                .install(&config, Source::Mirror(mirror.clone()))
+                .await
+                .is_err()
+        );
+        fs::write(files.join("b.gguf"), "abx").await.unwrap();
+        assert!(
+            bucket
+                .install(&config, Source::Mirror(mirror.clone()))
+                .await
+                .is_err()
+        );
+        assert!(!bucket.root.join(&digest).exists());
+        fs::write(files.join("b.gguf"), "abc").await.unwrap();
+        bucket
+            .install(&config, Source::Mirror(mirror))
+            .await
+            .unwrap();
+        pvc.install(&config, Source::Bucket(bucket.root.clone()))
+            .await
+            .unwrap();
+        pvc.verify(&config).await.unwrap();
+        fs::write(pvc.root.join(&digest).join("b.gguf"), "abd")
+            .await
+            .unwrap();
+        assert!(pvc.verify(&config).await.is_err());
+        fs::remove_file(pvc.root.join(&digest).join("b.gguf"))
+            .await
+            .unwrap();
+        assert!(pvc.verify(&config).await.is_err());
+        bucket.verify(&config).await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+}

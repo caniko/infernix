@@ -15,6 +15,8 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+#[cfg(feature = "cluster")]
+pub mod cluster;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
@@ -88,6 +90,7 @@ identifier!(ArtifactDigest, "artifact digest");
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
     Chat,
+    Vision,
     Embeddings,
     Rerank,
 }
@@ -1139,9 +1142,15 @@ UPDATE infernix_workload_workers
  WHERE id = $1 AND boot_id = $2;
 "#;
 
-    /// Claim's terminal-lease maintenance, callable without claiming or probing.
+    /// Also release retryable leases while no workers are running.
     pub const REAP_EXPIRED: &str = r#"
-WITH exhausted AS (
+WITH retryable AS (
+    UPDATE infernix_workload_jobs
+       SET state = 'pending', lease_owner = NULL, lease_boot_id = NULL,
+           lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+     WHERE state = 'leased' AND lease_expires_at <= now()
+       AND cancel_requested_at IS NULL AND attempts < max_attempts
+), exhausted AS (
     UPDATE infernix_workload_jobs AS job
        SET state = 'failed',
            error = COALESCE(error || '; ', '') || 'lease expired after the final attempt' ||
@@ -1186,6 +1195,7 @@ SELECT EXISTS (
        AND cancel_requested_at IS NULL
        AND (not_before IS NULL OR not_before <= now())
        AND requirements <@ $3::text[]
+       AND ('lane-c' = ANY(requirements)) = ('lane-c' = ANY($3::text[]))
        AND attempts < max_attempts
        AND (workload, queue) IN (SELECT * FROM unnest($4::text[], $5::text[]))
        AND EXISTS (
@@ -1243,6 +1253,7 @@ candidate AS (
        AND cancel_requested_at IS NULL
        AND (not_before IS NULL OR not_before <= now())
        AND requirements <@ $3::text[]
+       AND ('lane-c' = ANY(requirements)) = ('lane-c' = ANY($3::text[]))
        AND attempts < max_attempts
        AND (workload, queue) IN (
            SELECT * FROM unnest($6::text[], $7::text[])

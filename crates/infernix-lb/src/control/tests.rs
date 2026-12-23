@@ -286,7 +286,10 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
             "volumes":[{"name":"models","persistentVolumeClaim":{"claimName":"pvc"}}],
             "initContainers":[
                 {"image":d.verifier_image,"command":["infernix-workerd"],
-                 "args":["--config","/weights/manifest.json","init-weights","--root","/models","--bucket","/bucket","--region",d.region,"--digest",d.manifest_digest],
+                 "args":["--config","/weights/manifest.json","init-weights","--root","/models",
+                     "--bucket-url","https://canix-inference-object-store.canix-inference.svc:3900",
+                     "--s3-credentials-file","/run/secrets/s3/credentials.json","--ca-cert","/run/secrets/s3-ca/ca.crt",
+                     "--bucket","weights","--region",d.region,"--digest",d.manifest_digest],
                  "volumeMounts":[rw_mount]},
                 {"image":d.verifier_image,"command":["infernix-workerd"],
                  "args":["--config","/weights/manifest.json","verify-weights","--root","/models","--digest",d.manifest_digest,"--region",d.region],
@@ -296,6 +299,11 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
                 "resources":{"limits":limits},"env":[{"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"}]}]
         });
         assert!(verified_template(&spec, d, &m));
+        for token in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
+            let mut mutated = spec.clone();
+            mutated["initContainers"][0]["env"] = json!([{"name":token,"value":"forbidden"}]);
+            assert!(!verified_template(&mutated, d, &m), "{token}");
+        }
         for (path, bad) in [
             (
                 "/containers/0/args",
@@ -320,6 +328,30 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
             ("/containers/0/volumeMounts/0/readOnly", json!(false)),
             ("/initContainers/1/args/6", json!("different")),
             ("/initContainers/0/args/2", json!("hydrate-weights")),
+            (
+                "/initContainers/0/args/6",
+                json!("http://canix-inference-object-store.canix-inference.svc:3900"),
+            ),
+            ("/initContainers/0/args/6", json!("https://huggingface.co")),
+            (
+                "/initContainers/0/args/6",
+                json!("https://cdn-lfs.huggingface.co"),
+            ),
+            ("/initContainers/0/args/6", json!("https://hf.co")),
+            (
+                "/initContainers/0/args/6",
+                json!("https://other.canix-inference.svc:3900"),
+            ),
+            (
+                "/initContainers/0/args/6",
+                json!(format!("{WEIGHTS_ORIGIN}@evil.test")),
+            ),
+            (
+                "/initContainers/0/args/6",
+                json!(format!("{WEIGHTS_ORIGIN}/redirect")),
+            ),
+            ("/initContainers/0/args/10", json!("/tmp/untrusted.crt")),
+            ("/initContainers/0/args/12", json!("staging")),
             ("/containers/0/env/0/value", json!("0")),
         ] {
             let mut mutated = spec.clone();

@@ -1,5 +1,9 @@
-//! Hydration alone has upstream access. Bucket and PVC are separate mounts;
-//! publication requires same-filesystem atomic rename within the destination.
+//! Only the hydrator reads the Hub. S3 publishes the marker last; each replica
+//! verifies every shard before a same-filesystem atomic directory rename.
+mod store;
+pub use store::StoreArgs;
+#[cfg(test)]
+pub(crate) mod mock;
 use super::*;
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
@@ -159,6 +163,26 @@ impl Location {
         }
         Ok(())
     }
+    pub async fn hydrate(&self, manifest: &Path, ingress: Source, store: Source) -> Result<()> {
+        self.install(manifest, ingress).await?;
+        let dir = self.root.join(&self.digest);
+        let bytes = fs::read(dir.join("COMPLETE.json")).await?;
+        let m = self.parse(&bytes)?;
+        for pin in m.files {
+            store
+                .upload(
+                    &format!("{}/{}", self.digest, pin.file),
+                    &dir.join(&pin.file),
+                    &pin.sha256,
+                    pin.size_bytes,
+                )
+                .await?;
+        }
+        store
+            .publish_marker(&format!("{}/COMPLETE.json", self.digest), &bytes)
+            .await
+    }
+
     pub async fn install(&self, manifest: &Path, source: Source) -> Result<()> {
         let bytes = fs::read(manifest).await?;
         let m = self.parse(&bytes)?;
@@ -169,34 +193,48 @@ impl Location {
         if target.try_exists()? {
             return self.check_dir(&target, &m).await;
         }
-        let upstream = if let Source::Bucket(bucket) = &source {
-            let dir = bucket.join(&self.digest);
-            self.check_marker(&dir).await?;
-            Some(dir)
-        } else {
-            None
-        };
+        match &source {
+            #[cfg(test)]
+            Source::Bucket(bucket) => self.check_marker(&bucket.join(&self.digest)).await?,
+            Source::ObjectStore { .. } => {
+                let marker = source
+                    .marker(
+                        &format!("{}/COMPLETE.json", self.digest),
+                        bytes.len() as u64,
+                    )
+                    .await?;
+                self.parse(&marker)?;
+            }
+            _ => {}
+        }
         let staging = self.root.join(format!(".{}.partial", self.digest));
         if staging.try_exists()? {
             fs::remove_dir_all(&staging).await?;
         }
         fs::create_dir(&staging).await?;
-        let mut buf = vec![0; 256 * 1024];
+        let mut buf = Vec::new();
         for pin in &m.files {
             let dest = staging.join(&pin.file);
             fs::create_dir_all(dest.parent().context("missing weight directory")?).await?;
             let mut out = File::create_new(&dest).await?;
             match &source {
-                Source::Bucket(_) => {
-                    copy_checked(
-                        upstream.as_ref().context("missing bucket")?,
-                        pin,
-                        Some(&mut out),
-                        &mut buf,
-                    )
-                    .await?
+                Source::ObjectStore { .. } => {
+                    source
+                        .download(
+                            &format!("{}/{}", self.digest, pin.file),
+                            &mut out,
+                            &pin.sha256,
+                            Some(pin.size_bytes),
+                        )
+                        .await?;
+                }
+                #[cfg(test)]
+                Source::Bucket(bucket) => {
+                    buf.resize(256 * 1024, 0);
+                    copy_checked(&bucket.join(&self.digest), pin, Some(&mut out), &mut buf).await?
                 }
                 Source::Mirror(root) => {
+                    buf.resize(256 * 1024, 0);
                     copy_checked(
                         &root.join(&pin.repo).join(&pin.rev),
                         pin,
@@ -214,16 +252,8 @@ impl Location {
                     if let Some(token) = token {
                         request = request.bearer_auth(token.trim());
                     }
-                    let mut response = request.send().await?.error_for_status()?;
-                    let mut sha = Sha256::new();
-                    let mut size = 0;
-                    while let Some(chunk) = response.chunk().await? {
-                        size += chunk.len() as u64;
-                        ensure!(size <= pin.size_bytes, "oversized shard");
-                        sha.update(&chunk);
-                        out.write_all(&chunk).await?;
-                    }
-                    check_hash(pin, size, sha)?;
+                    let response = request.send().await?.error_for_status()?;
+                    store::copy_response(response, &mut out, &pin.sha256, pin.size_bytes).await?;
                 }
             }
             out.flush().await?;
@@ -240,6 +270,15 @@ impl Location {
     }
 }
 pub enum Source {
+    ObjectStore {
+        client: reqwest::Client,
+        endpoint: reqwest::Url,
+        bucket: String,
+        access_key: String,
+        secret_key: String,
+        region: String,
+    },
+    #[cfg(test)]
     Bucket(PathBuf),
     Mirror(PathBuf),
     Hub(reqwest::Client, Option<String>),
@@ -292,6 +331,99 @@ async fn copy_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::Method;
+
+    #[tokio::test]
+    async fn signed_store_publishes_last_and_verifies_each_replica() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let rev = "b".repeat(40);
+        let mirror = root.join("mirror");
+        let files = mirror.join("owner/model").join(&rev);
+        fs::create_dir_all(&files).await.unwrap();
+        let mut s3 = mock::Server::start(&root).await;
+        let endpoint = s3.args.bucket_url.clone();
+        for bad in [
+            "http://localhost",
+            "https://huggingface.co",
+            "https://hf.co",
+            "https://cdn-lfs.huggingface.co",
+            "https://a.hf.co.",
+            "https://HF.CO",
+            "https://u@private",
+            "https://private/path",
+        ] {
+            s3.args.bucket_url = bad.into();
+            assert!(s3.args.open("weights", "eu").is_err(), "{bad}");
+        }
+        s3.args.bucket_url = endpoint;
+        let data = vec![42; 300_000];
+        let pins: Vec<_> = ["a","nested/b"].iter().map(|name| json!({"file":name,"repo":"owner/model","rev":rev,"size_bytes":data.len(),"sha256":result::sha256_bytes(&data)})).collect();
+        let manifest = json!({"files":pins,"required_files":["a","nested/b"],"license_accepted":true,"allowed_regions":["eu"],"backend_image_digest":format!("sha256:{}","a".repeat(64)),"ctx_size":32,"vram_mib":0,"quantization":"q4"});
+        let digest = result::sha256_bytes(&serde_json::to_vec(&manifest).unwrap());
+        let config = root.join("manifest.json");
+        fs::write(
+            &config,
+            json!({"digest":digest,"manifest":manifest}).to_string(),
+        )
+        .await
+        .unwrap();
+        let location = |name| Location {
+            root: root.join(name),
+            digest: digest.clone(),
+            region: "eu".into(),
+        };
+        let scratch = location("scratch");
+        let replica = location("models");
+        let hydrate = || {
+            scratch.hydrate(
+                &config,
+                Source::Mirror(mirror.clone()),
+                s3.source("weights"),
+            )
+        };
+        let install = || replica.install(&config, s3.source("weights"));
+        fs::write(files.join("a"), &data).await.unwrap();
+        fs::create_dir(files.join("nested")).await.unwrap();
+        fs::write(files.join("nested/b"), "short").await.unwrap();
+        assert!(hydrate().await.is_err());
+        assert!(s3.objects.lock().unwrap().requests.is_empty());
+        fs::write(files.join("nested/b"), &data).await.unwrap();
+        let key = format!("/weights/{digest}/nested/b");
+        let marker = format!("/weights/{digest}/COMPLETE.json");
+        s3.objects.lock().unwrap().reject = Some((Method::PUT, key.clone()));
+        assert!(hydrate().await.is_err());
+        assert!(!s3.objects.lock().unwrap().data.contains_key(&marker));
+        assert!(install().await.is_err());
+        s3.objects.lock().unwrap().reject = None;
+        hydrate().await.unwrap();
+        assert_eq!(
+            s3.objects.lock().unwrap().requests.last(),
+            Some(&(Method::PUT, marker))
+        );
+        for bad in [
+            vec![0; data.len()],
+            vec![42; data.len() - 1],
+            vec![42; data.len() + 1],
+        ] {
+            s3.objects
+                .lock()
+                .unwrap()
+                .data
+                .insert(key.clone(), bad.into());
+            assert!(install().await.is_err());
+            assert!(!replica.root.join(&digest).exists());
+        }
+        s3.objects.lock().unwrap().data.insert(key, data.into());
+        let pinned = fs::read(&s3.args.ca_cert).await.unwrap();
+        let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        fs::write(&s3.args.ca_cert, other.cert.pem()).await.unwrap();
+        assert!(install().await.is_err());
+        fs::write(&s3.args.ca_cert, pinned).await.unwrap();
+        install().await.unwrap();
+        replica.verify(&config).await.unwrap();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
     #[tokio::test]
     async fn missing_or_corrupt_shard_never_publishes_and_previous_digest_survives() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

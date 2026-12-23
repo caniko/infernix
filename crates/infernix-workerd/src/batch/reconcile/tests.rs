@@ -1,6 +1,39 @@
 use super::*;
 use infernix_workload_testing::{TestCluster, fresh_database};
 use std::sync::Mutex;
+use weights::mock::Server;
+
+fn storage(root: &Path, s3: &Server) -> Storage {
+    Storage {
+        object_store: ObjectStore {
+            endpoint: s3.args.bucket_url.clone(),
+            region: "eu".into(),
+            ca_secret: "canix-inference-object-store-ca".into(),
+            weights_bucket: "weights".into(),
+            inputs_bucket: "inputs".into(),
+            staging_bucket: "staging".into(),
+            worker_secret: "canix-inference-worker-s3".into(),
+            controller_credentials_file: s3.args.s3_credentials_file.clone(),
+        },
+        ledger_secret: "db".into(),
+        proxy_secret: "proxy".into(),
+        proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
+        proxy_upstream: "192.0.2.1:5432".parse().unwrap(),
+        proxy_sni: "ledger.example.org".into(),
+        artifact_root: root.join("outputs"),
+    }
+}
+
+fn cli(c: &Value) -> CommandKind {
+    let args = c["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap());
+    Args::try_parse_from(std::iter::once("infernix-workerd").chain(args))
+        .unwrap()
+        .command
+}
 
 #[derive(Default)]
 struct Capacity(Mutex<Vec<Value>>);
@@ -58,18 +91,8 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         weight_storage_gib: 10,
         deadline_seconds: 900,
     };
-    let storage = Storage {
-        staging_pvc: "stage".into(),
-        bucket_pvc: "bucket".into(),
-        inputs_pvc: "inputs".into(),
-        ledger_secret: "db".into(),
-        proxy_secret: "proxy".into(),
-        proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
-        proxy_upstream: "192.0.2.1:5432".parse().unwrap(),
-        proxy_sni: "ledger.example.org".into(),
-        staging_root: cluster.root().join("stage"),
-        artifact_root: cluster.root().join("outputs"),
-    };
+    let s3 = Server::start(cluster.root()).await;
+    let storage = storage(cluster.root(), &s3);
     let mut fingerprints = Vec::new();
     for (vendor, resource) in [
         ("cpu", None),
@@ -93,9 +116,39 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
             "RuntimeDefault"
         );
         assert_eq!(spec["automountServiceAccountToken"], false);
+        let volumes = spec["volumes"].as_array().unwrap();
+        assert!(
+            volumes
+                .iter()
+                .all(|v| v.get("persistentVolumeClaim").is_none())
+        );
+        for name in ["inputs", "staging"] {
+            assert!(
+                volumes
+                    .iter()
+                    .any(|v| v["name"] == name && v["emptyDir"].is_object())
+            );
+        }
+        assert!(volumes.iter().any(|v| v["name"] == "models"
+            && v["ephemeral"]["volumeClaimTemplate"]["spec"]["accessModes"]
+                == json!(["ReadWriteOnce"])));
+        assert!(
+            matches!(cli(&spec["initContainers"][0]), CommandKind::InitWeights { store, bucket, .. } if store.bucket_url == s3.args.bucket_url && bucket == "weights")
+        );
         for field in ["containers", "initContainers"] {
             for container in spec[field].as_array().unwrap() {
                 let context = &container["securityContext"];
+                assert!(container.get("envFrom").is_none());
+                assert!(
+                    !container["env"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| matches!(
+                            e["name"].as_str(),
+                            Some("HF_TOKEN" | "HUGGING_FACE_HUB_TOKEN")
+                        ))
+                );
                 assert_eq!(context["allowPrivilegeEscalation"], false);
                 assert_eq!(context["capabilities"]["drop"], json!(["ALL"]));
             }
@@ -126,9 +179,15 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
             ])
         );
         let worker = &spec["containers"][0];
-        assert_eq!(
-            worker["args"],
-            json!(["--config", "/weights/worker.toml", "worker", "--once"])
+        assert!(
+            matches!(cli(worker), CommandKind::Worker { once: true, remote } if remote.bucket_url.as_ref() == Some(&s3.args.bucket_url))
+        );
+        assert!(
+            !worker["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "weights-s3")
         );
         if let Some(key) = resource {
             assert_eq!(worker["resources"]["limits"][key], 1);
@@ -137,14 +196,16 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
             assert_eq!(worker["resources"], json!({}));
         }
     }
+    let input = result::sha256_bytes(b"abc");
     let principals = ["alice", "bob"].map(|owner| Principal {
         owner: owner.into(),
         token_sha256: result::sha256_bytes(owner.as_bytes()),
         profiles: ["edit".into()].into(),
-        inputs: BTreeSet::new(),
+        inputs: [input.clone()].into(),
     });
     let g = Arc::new(Gateway {
         db: db.clone(),
+        staging: s3.source("staging"),
         profiles: vec![profile],
         principals: principals.into(),
         storage,
@@ -158,7 +219,7 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     let put = |seed: u64| {
         http.post(&url)
             .bearer_auth("alice")
-            .json(&json!({"profile":"edit","parameters":{"steps":1},"seed":seed,"inputs":[]}))
+            .json(&json!({"profile":"edit","parameters":{"steps":1},"seed":seed,"inputs":[input,{"sha256":input,"size_bytes":3}]}))
             .send()
     };
     let first = put(1).await.unwrap();
@@ -222,9 +283,8 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         .await
         .unwrap()
         .unwrap()
-        .lease
     };
-    let old = claim().await;
+    let old = claim().await.lease;
     // Even a clean exit from --once, which logs task errors, is not a verdict.
     let finished = || {
         api.0.lock().unwrap()[0]["status"] =
@@ -243,19 +303,72 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         JobState::Pending
     );
     sync(&g, &api, p, &mut backoff).await.unwrap();
-    let lease = claim().await;
+    let job = claim().await;
+    let lease = job.lease.clone();
     assert_eq!(lease.attempt, 2);
     assert_ne!(old.worker_id, lease.worker_id);
     assert!(!db.complete(&old, &json!({})).await.unwrap());
-    let path = g.storage.staging_root.join(id.as_str()).join("2");
-    std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("out"), b"abc").unwrap();
-    std::fs::write(path.join("meta"), b"xyz").unwrap();
+    let root = cluster.root();
+    let input_root = root.join("inputs");
+    fs::create_dir(&input_root).await.unwrap();
+    let store = WorkerStore {
+        inputs: s3.source("inputs"),
+        staging: s3.source("staging"),
+        input_root: input_root.clone(),
+    };
+    let input_key = format!("/inputs/{input}");
+    let mut unpinned = job.clone();
+    unpinned.payload["inputs"] = json!(["../bad"]);
+    assert!(store.fetch_inputs(&unpinned).await.is_err());
+    assert!(s3.objects.lock().unwrap().requests.is_empty());
+    for bad in ["abd", "ab", "abcd"] {
+        s3.objects
+            .lock()
+            .unwrap()
+            .data
+            .insert(input_key.clone(), bad.into());
+        assert!(store.fetch_inputs(&job).await.is_err());
+        assert!(!input_root.join(&input).exists());
+        assert!(!input_root.join(format!(".{input}.part")).exists());
+    }
+    s3.objects
+        .lock()
+        .unwrap()
+        .data
+        .insert(input_key, "abc".into());
     let value = json!({"artifacts":[
         {"source":"metadata","path":"meta","size":3,"sha256":result::sha256_bytes(b"xyz"),"mime":"text/plain"},
-        {"source":"output","path":"out","size":3,"sha256":result::sha256_bytes(b"abc"),"mime":"text/plain"}
+        {"source":"output","path":"out-file","size":3,"sha256":result::sha256_bytes(b"abc"),"mime":"text/plain"}
     ],"contentFingerprint":"a".repeat(64),"cacheHit":false,"validation":{"state":"ok","findings":[]},"telemetry":{"peakVramBytes":1,"peakRssBytes":1,"gpuSeconds":1,"cpuSeconds":0,"maxTempC":null,"maxPowerW":null,"device":"amd","backend":"rocm"}});
-    assert!(db.complete(&lease, &value).await.unwrap());
+    let mut config: Config = serde_json::from_value(json!({
+        "worker":{"id":lease.worker_id.as_str(),"staging_root":root.join("stage")},
+        "adapters":[{"workload":"vagrant","queues":["gpu"],"profiles":["edit"],"artifacts":true,
+            "command":"sh","args":["-ec",r#"read -r envelope
+                cat "$INPUT" > "$INFERNIX_WORKLOAD_STAGING_DIRECTORY/out-file"
+                printf xyz > "$INFERNIX_WORKLOAD_STAGING_DIRECTORY/meta"
+                printf %s "$RESULT""#],
+            "environment":{"INPUT":input_root.join(&input),"RESULT":value.to_string()}
+        }]
+    }))
+    .unwrap();
+    config.worker.cluster = Some(Arc::new(store));
+    let (_tx, shutdown) = watch::channel(false);
+    execute_job(
+        db.clone(),
+        config.clone(),
+        job,
+        AdmissionLog::default(),
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let output_key = format!("/staging/{}/2/output", id.as_str());
+    assert_eq!(s3.objects.lock().unwrap().data[&output_key], "abc");
+    assert_eq!(
+        db.status(&id).await.unwrap().unwrap().state,
+        JobState::Succeeded
+    );
+    fs::remove_dir_all(root.join("stage")).await.unwrap();
     finished();
     sync(&g, &api, p, &mut backoff).await.unwrap();
     assert_eq!(api.0.lock().unwrap().len(), 1);
@@ -274,7 +387,62 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     );
     std::fs::remove_file(dest.join("output")).unwrap();
     std::fs::write(dest.join(".output.part"), b"a").unwrap();
+    for bad in ["bad", "ab"] {
+        s3.objects
+            .lock()
+            .unwrap()
+            .data
+            .insert(output_key.clone(), bad.into());
+        assert!(deliver(&g, &id, &lease.worker_id).await.is_err());
+        assert!(
+            db.status(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_at
+                .is_none()
+        );
+        assert!(!dest.join("output").exists());
+    }
+    s3.objects
+        .lock()
+        .unwrap()
+        .data
+        .insert(output_key.clone(), "abc".into());
+    s3.objects.lock().unwrap().reject = Some((Method::DELETE, output_key.clone()));
+    assert!(deliver(&g, &id, &lease.worker_id).await.is_err());
+    assert!(
+        db.status(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some()
+    );
+    assert!(
+        g.storage
+            .artifact_root
+            .join(".cleanup")
+            .join(id.as_str())
+            .exists()
+    );
+    s3.objects.lock().unwrap().reject = None;
     deliver(&g, &id, &lease.worker_id).await.unwrap();
+    assert!(
+        !s3.objects
+            .lock()
+            .unwrap()
+            .data
+            .keys()
+            .any(|k| k.starts_with("/staging/"))
+    );
+    assert!(
+        !g.storage
+            .artifact_root
+            .join(".cleanup")
+            .join(id.as_str())
+            .exists()
+    );
     sync(&g, &api, p, &mut backoff).await.unwrap();
     assert!(api.0.lock().unwrap().is_empty());
     let item = format!("{url}/{}/artifacts/output", id.as_str());
@@ -301,6 +469,27 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     let s = db.status(&id).await.unwrap().unwrap();
     assert_eq!(s.attempts, 2);
     assert!(s.delivered_at.is_some());
+
+    // A failed second PUT must not commit an incomplete result or retain the first object.
+    let response = put(3).await.unwrap();
+    assert_eq!(response.status(), 202);
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    let job = claim().await;
+    let id = job.lease.job_id.clone();
+    config.worker.id = job.lease.worker_id.as_str().into();
+    let key = format!("/staging/{}/1/output", id.as_str());
+    s3.objects.lock().unwrap().reject = Some((Method::PUT, key.clone()));
+    assert!(
+        execute_job(db.clone(), config, job, AdmissionLog::default(), shutdown)
+            .await
+            .is_err()
+    );
+    let status = db.status(&id).await.unwrap().unwrap();
+    assert_eq!(status.state, JobState::Pending);
+    assert!(status.result.is_none());
+    let objects = s3.objects.lock().unwrap();
+    assert!(objects.requests.contains(&(Method::PUT, key)));
+    assert!(!objects.data.keys().any(|k| k.starts_with("/staging/")));
     server.abort();
 }
 
@@ -324,20 +513,11 @@ async fn pre_claim_job_failures_back_off_exponentially_without_crash_looping() {
         weight_storage_gib: 10,
         deadline_seconds: 900,
     };
-    let storage = Storage {
-        staging_pvc: "stage".into(),
-        bucket_pvc: "bucket".into(),
-        inputs_pvc: "inputs".into(),
-        ledger_secret: "db".into(),
-        proxy_secret: "proxy".into(),
-        proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
-        proxy_upstream: "192.0.2.1:5432".parse().unwrap(),
-        proxy_sni: "ledger.example.org".into(),
-        staging_root: cluster.root().join("stage"),
-        artifact_root: cluster.root().join("outputs"),
-    };
+    let s3 = Server::start(cluster.root()).await;
+    let storage = storage(cluster.root(), &s3);
     let g = Arc::new(Gateway {
         db: db.clone(),
+        staging: s3.source("staging"),
         profiles: vec![profile],
         principals: vec![Principal {
             owner: "alice".into(),

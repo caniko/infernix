@@ -51,6 +51,7 @@ pub struct ValidatedArtifact {
     pub path: PathBuf,
     pub sha256: String,
     pub mime: String,
+    pub size: u64,
 }
 
 /// A validated adapter result plus the raw JSON stored in the ledger.
@@ -209,6 +210,7 @@ pub fn validate_result(
             path,
             sha256: digest,
             mime: artifact.mime.clone(),
+            size: artifact.size,
         });
     }
 
@@ -248,13 +250,16 @@ pub fn retained_artifacts(
             path,
             sha256: digest,
             mime: artifact.mime.clone(),
+            size: artifact.size,
         });
     }
     Ok(artifacts)
 }
 
 /// Type-check the required result fields beyond what serde enforces.
-fn check_result_document(result: &AdapterResult) -> std::result::Result<(), ValidationError> {
+pub(crate) fn check_result_document(
+    result: &AdapterResult,
+) -> std::result::Result<(), ValidationError> {
     if !valid_sha256(&result.content_fingerprint) {
         return Err(ValidationError::InvalidFingerprint);
     }

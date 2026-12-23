@@ -451,6 +451,8 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
     }
     model && served_count == 1
 }
+const WEIGHTS_ORIGIN: &str = "https://canix-inference-object-store.canix-inference.svc:3900";
+
 fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
     if init.get("restartPolicy").is_some()
         || init.get("envFrom").is_some()
@@ -474,22 +476,27 @@ fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
     let Some(args) = init["args"].as_array() else {
         return false;
     };
-    let strs: Option<Vec<&str>> = args.iter().map(Value::as_str).collect();
-    let Some(strs) = strs else {
-        return false;
-    };
-    let core_ok = strs.len() == 11
-        && strs[0] == "--config"
-        && strs[1] == "/weights/manifest.json"
-        && strs[2] == "init-weights"
-        && strs[3] == "--root"
-        && strs[4] == "/models"
-        && strs[5] == "--bucket"
-        && !strs[6].is_empty()
-        && strs[7] == "--region"
-        && strs[8] == d.region
-        && strs[9] == "--digest"
-        && strs[10] == d.manifest_digest;
+    // Exact argv: no alternate origin, redirector, local bucket or extra flags.
+    let expected = [
+        "--config",
+        "/weights/manifest.json",
+        "init-weights",
+        "--root",
+        "/models",
+        "--bucket-url",
+        WEIGHTS_ORIGIN,
+        "--s3-credentials-file",
+        "/run/secrets/s3/credentials.json",
+        "--ca-cert",
+        "/run/secrets/s3-ca/ca.crt",
+        "--bucket",
+        "weights",
+        "--region",
+        &d.region,
+        "--digest",
+        &d.manifest_digest,
+    ];
+    let core_ok = args.iter().map(Value::as_str).eq(expected.map(Some));
     let models_mount_ok = init["volumeMounts"].as_array().is_some_and(|v| {
         v.iter()
             .filter(|m| {

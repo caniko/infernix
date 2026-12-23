@@ -14,7 +14,12 @@ use infernix_workload::{
 };
 pub use reconcile::run;
 use reqwest::Method;
+use tokio::fs::{self, File};
 use weights::digest;
+
+const CA_FILE: &str = "/run/secrets/s3-ca/ca.crt";
+const CREDENTIALS_FILE: &str = "/run/secrets/s3/credentials.json";
+const READER_SECRET: &str = "canix-inference-weights-reader-s3";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,18 +31,154 @@ struct Controller {
     principals: Vec<Principal>,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Storage {
-    staging_pvc: String,
-    bucket_pvc: String,
-    inputs_pvc: String,
+    object_store: ObjectStore,
     ledger_secret: String,
     proxy_image: String,
     proxy_secret: String,
     proxy_upstream: std::net::SocketAddr,
     proxy_sni: String,
-    staging_root: PathBuf,
     artifact_root: PathBuf,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectStore {
+    endpoint: String,
+    region: String,
+    ca_secret: String,
+    weights_bucket: String,
+    inputs_bucket: String,
+    staging_bucket: String,
+    worker_secret: String,
+    controller_credentials_file: PathBuf,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct WorkerArgs {
+    #[arg(long)]
+    bucket_url: Option<String>,
+    #[arg(long)]
+    s3_credentials_file: Option<PathBuf>,
+    #[arg(long)]
+    ca_cert: Option<PathBuf>,
+    #[arg(long, default_value = "inputs")]
+    inputs_bucket: String,
+    #[arg(long, default_value = "staging")]
+    staging_bucket: String,
+}
+
+pub struct WorkerStore {
+    inputs: weights::Source,
+    staging: weights::Source,
+    input_root: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Input {
+    Digest(String),
+    Pin { sha256: String, size_bytes: u64 },
+}
+impl Input {
+    fn pin(&self) -> (&str, Option<u64>) {
+        match self {
+            Self::Digest(d) => (d, None),
+            Self::Pin { sha256, size_bytes } => (sha256, Some(*size_bytes)),
+        }
+    }
+}
+
+fn staging_key(id: &JobId, attempt: u32, source: &str) -> String {
+    format!("{}/{attempt}/{source}", id.as_str())
+}
+
+impl WorkerStore {
+    pub async fn fetch_inputs(&self, job: &ClaimedJob) -> Result<()> {
+        ensure!(
+            job.requirements.contains("lane-c")
+                && result::valid_generation_request_id(job.lease.job_id.as_str()),
+            "invalid batch job"
+        );
+        let inputs = Vec::<Input>::deserialize(&job.payload["inputs"])?;
+        let mut pins = BTreeMap::new();
+        for input in &inputs {
+            let (sha, size) = input.pin();
+            ensure!(digest(sha), "invalid input digest");
+            let previous = pins.entry(sha).or_insert(size);
+            if let Some(size) = size {
+                ensure!(
+                    previous.is_none_or(|n| n == size),
+                    "conflicting input sizes"
+                );
+                *previous = Some(size);
+            }
+        }
+        for (sha, size) in pins {
+            let tmp = self.input_root.join(format!(".{sha}.part"));
+            let mut out = File::create_new(&tmp).await?;
+            if let Err(error) = self.inputs.download(sha, &mut out, sha, size).await {
+                fs::remove_file(tmp).await?;
+                return Err(error);
+            }
+            fs::rename(tmp, self.input_root.join(sha)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn stage(
+        &self,
+        id: &JobId,
+        attempt: u32,
+        artifacts: &[result::ValidatedArtifact],
+    ) -> Result<()> {
+        for (i, a) in artifacts.iter().enumerate() {
+            if let Err(error) = self
+                .staging
+                .upload(
+                    &staging_key(id, attempt, &a.source),
+                    &a.path,
+                    &a.sha256,
+                    a.size,
+                )
+                .await
+            {
+                // No verdict can reference this attempt. Even the failed PUT
+                // may have reached Garage if its response was lost.
+                for partial in &artifacts[..=i] {
+                    let key = staging_key(id, attempt, &partial.source);
+                    if let Err(err) = self.staging.delete(&key).await {
+                        warn!(%key, %err, "could not remove incomplete staging object");
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+// S3 transfers can span several lease periods. No adapter is active here.
+pub async fn transfer(
+    client: &WorkloadClient,
+    worker: &WorkerConfig,
+    lease: &infernix_workload::Lease,
+    work: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let mut heartbeat = interval(StdDuration::from_secs(worker.heartbeat_interval_secs));
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            _ = heartbeat.tick() => {
+                let renewal = renew_lease(client, lease, Duration::seconds(worker.lease_duration_secs as i64), 0).await?;
+                ensure!(!matches!(renewal, Renewal::Renewed { cancel_requested_at: Some(_) }), "batch transfer cancelled");
+            }
+            result = &mut work => return result,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Principal {
     owner: String,
@@ -118,13 +259,21 @@ impl Profile {
             resources = json!({"limits":{(device):1},"requests":{(device):1}});
             affinity = json!({"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"infernix.io/vram-mib","operator":"Gt","values":[(self.min_vram_mib-1).to_string()]}]}]}}});
         }
-        let worker = json!({"name":"worker","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/worker.toml","worker","--once"],"resources":resources,
+        let store = &storage.object_store;
+        let ca = json!({"name":"s3-ca","mountPath":"/run/secrets/s3-ca","readOnly":true});
+        let credentials =
+            |name: &str| json!({"name":name,"mountPath":"/run/secrets/s3","readOnly":true});
+        let worker = json!({"name":"worker","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/worker.toml","worker","--once",
+            "--bucket-url",store.endpoint,"--s3-credentials-file",CREDENTIALS_FILE,"--ca-cert",CA_FILE,
+            "--inputs-bucket",store.inputs_bucket,"--staging-bucket",store.staging_bucket],"resources":resources,
             "env":[{"name":"INFERNIX_K8S_JOB","value":name},{"name":"INFERNIX_K8S_PROFILE","value":serde_json::to_string(self).expect("serializable profile")},
                 {"name":"INFERNIX_WORKLOAD_DATABASE_URL","valueFrom":{"secretKeyRef":{"name":storage.ledger_secret,"key":"url"}}},
                 {"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"},{"name":"INFERNIX_MODEL_ROOT","value":format!("/models/{}",self.manifest_digest)}],
-            "volumeMounts":[{"name":"tmp","mountPath":"/tmp"},{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models","readOnly":true},{"name":"staging","mountPath":"/staging"},{"name":"inputs","mountPath":"/inputs","readOnly":true}]});
-        let init = json!({"name":"init-weights","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/manifest.json","init-weights","--root","/models","--bucket","/bucket","--region",self.region,"--digest",self.manifest_digest],
-            "volumeMounts":[{"name":"bucket","mountPath":"/bucket","readOnly":true},{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models"}]});
+            "volumeMounts":[ca,credentials("worker-s3"),{"name":"tmp","mountPath":"/tmp"},{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models","readOnly":true},{"name":"staging","mountPath":"/staging"},{"name":"inputs","mountPath":"/inputs"}]});
+        let init = json!({"name":"init-weights","image":self.image,"securityContext":restricted,"command":["infernix-workerd"],"args":["--config","/weights/manifest.json","init-weights","--root","/models",
+            "--bucket-url",store.endpoint,"--s3-credentials-file",CREDENTIALS_FILE,"--ca-cert",CA_FILE,
+            "--bucket",store.weights_bucket,"--region",self.region,"--digest",self.manifest_digest],
+            "volumeMounts":[ca,credentials("weights-s3"),{"name":"weights","mountPath":"/weights","readOnly":true},{"name":"models","mountPath":"/models"}]});
         // Native sidecar exits with the worker. Only the proxy sees client keys.
         let proxy = json!({
             "name":"ledger-mtls","image":storage.proxy_image,"restartPolicy":"Always",
@@ -138,9 +287,11 @@ impl Profile {
         });
         let volumes = json!([{"name":"weights","configMap":{"name":self.config_map}},{"name":"proxy","secret":{"secretName":storage.proxy_secret}},
             {"name":"tmp","emptyDir":{}},
-            {"name":"models","ephemeral":{"volumeClaimTemplate":{"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":format!("{}Gi",self.weight_storage_gib)}}}}}},
-            {"name":"bucket","persistentVolumeClaim":{"claimName":storage.bucket_pvc,"readOnly":true}},{"name":"inputs","persistentVolumeClaim":{"claimName":storage.inputs_pvc,"readOnly":true}},
-            {"name":"staging","persistentVolumeClaim":{"claimName":storage.staging_pvc}}]);
+            {"name":"models","ephemeral":{"volumeClaimTemplate":{"spec":{"storageClassName":"canix-csi-rwo","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":format!("{}Gi",self.weight_storage_gib)}}}}}},
+            {"name":"s3-ca","secret":{"secretName":store.ca_secret,"defaultMode":288}},
+            {"name":"weights-s3","secret":{"secretName":READER_SECRET,"defaultMode":288}},
+            {"name":"worker-s3","secret":{"secretName":store.worker_secret,"defaultMode":288}},
+            {"name":"inputs","emptyDir":{}},{"name":"staging","emptyDir":{}}]);
         json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":name,"labels":labels},"spec":{"backoffLimit":0,"parallelism":1,"completions":1,"activeDeadlineSeconds":self.deadline_seconds,
             "template":{"metadata":{"labels":labels},"spec":{"restartPolicy":"Never","automountServiceAccountToken":false,
                 "serviceAccountName":"canix-inference-workload",
@@ -149,10 +300,22 @@ impl Profile {
     }
 }
 
-pub async fn configure_worker(cfg: &mut Config, contents: &[u8]) -> Result<()> {
+pub async fn configure_worker(
+    cfg: &mut Config,
+    contents: &[u8],
+    once: bool,
+    remote: &WorkerArgs,
+) -> Result<()> {
     let Some(name) = std::env::var_os("INFERNIX_K8S_JOB") else {
+        ensure!(
+            remote.bucket_url.is_none()
+                && remote.ca_cert.is_none()
+                && remote.s3_credentials_file.is_none(),
+            "object storage requires a cluster Job"
+        );
         return Ok(());
     };
+    ensure!(once, "cluster workers must run once");
     let profile: Profile = serde_json::from_str(&std::env::var("INFERNIX_K8S_PROFILE")?)?;
     profile.validate()?;
     ensure!(
@@ -185,7 +348,19 @@ pub async fn configure_worker(cfg: &mut Config, contents: &[u8]) -> Result<()> {
         .await?;
     cfg.worker.id = name.into_string().map_err(|_| anyhow!("bad job name"))?;
     cfg.worker.boot_id = Some(Uuid::new_v4().to_string());
-    cfg.worker.cluster = true;
+    let store = weights::StoreArgs {
+        bucket_url: remote.bucket_url.clone().context("missing bucket URL")?,
+        s3_credentials_file: remote
+            .s3_credentials_file
+            .clone()
+            .context("missing S3 credentials")?,
+        ca_cert: remote.ca_cert.clone().context("missing S3 CA")?,
+    };
+    cfg.worker.cluster = Some(Arc::new(WorkerStore {
+        inputs: store.open(&remote.inputs_bucket, &profile.region)?,
+        staging: store.open(&remote.staging_bucket, &profile.region)?,
+        input_root: "/inputs".into(),
+    }));
     cfg.worker.concurrency = 1;
     cfg.worker.capabilities = profile.requirements();
     cfg.worker.gpu_device = None;
@@ -198,6 +373,7 @@ struct Gateway {
     profiles: Vec<Profile>,
     principals: Vec<Principal>,
     storage: Storage,
+    staging: weights::Source,
 }
 impl Gateway {
     fn principal(&self, headers: &HeaderMap) -> Result<&Principal, StatusCode> {
@@ -242,7 +418,7 @@ fn unavailable(e: impl std::fmt::Display) -> StatusCode {
 #[serde(deny_unknown_fields)]
 struct Submission {
     profile: String,
-    inputs: Vec<String>,
+    inputs: Vec<Input>,
     seed: u64,
     parameters: BTreeMap<String, Value>,
 }
@@ -264,11 +440,10 @@ async fn enqueue(
         .iter()
         .find(|p| p.name == input.profile && principal.profiles.contains(&p.name))
         .ok_or(StatusCode::FORBIDDEN)?;
-    if !input
-        .inputs
-        .iter()
-        .all(|d| digest(d) && principal.inputs.contains(d))
-    {
+    if !input.inputs.iter().all(|input| {
+        let (d, _) = input.pin();
+        digest(d) && principal.inputs.contains(d)
+    }) {
         return Err(StatusCode::FORBIDDEN);
     }
     let mut payload = json!({"owner":principal.owner,"profile":p.name,"inputs":input.inputs,"seed":input.seed,"parameters":input.parameters,"manifest":p.manifest_digest,"adapter":p.image,"config":p.config_sha256});
@@ -326,7 +501,7 @@ async fn artifact(
         return Err(StatusCode::NOT_FOUND);
     }
     let result = s.result.ok_or(StatusCode::NOT_FOUND)?;
-    if !result::valid_source(&source) {
+    if !result::valid_source(&source) || !result::valid_generation_request_id(id.as_str()) {
         return Err(StatusCode::NOT_FOUND);
     }
     let item = result["artifacts"]

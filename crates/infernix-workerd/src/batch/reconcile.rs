@@ -3,7 +3,7 @@ use std::future::IntoFuture;
 #[cfg(test)]
 mod tests;
 
-pub async fn run(path: &Path) -> Result<()> {
+pub async fn run(path: &Path, args: weights::StoreArgs) -> Result<()> {
     let contents = std::fs::read_to_string(path)?;
     let cfg: Controller = if path.extension().is_some_and(|ext| ext == "toml") {
         toml::from_str(&contents)?
@@ -14,9 +14,24 @@ pub async fn run(path: &Path) -> Result<()> {
         cfg.listen.ip().is_loopback(),
         "serve the batch gateway behind a local TLS terminator"
     );
+    let store = &cfg.storage.object_store;
+    ensure!(
+        args.bucket_url == store.endpoint
+            && args.s3_credentials_file == store.controller_credentials_file
+            && label(&store.ca_secret)
+            && label(&store.worker_secret)
+            && label(&store.weights_bucket)
+            && label(&store.inputs_bucket)
+            && store.weights_bucket != store.inputs_bucket
+            && store.weights_bucket != store.staging_bucket
+            && store.inputs_bucket != store.staging_bucket,
+        "invalid object store configuration"
+    );
+    let staging = args.open(&store.staging_bucket, &store.region)?;
     let mut names = BTreeSet::new();
     for p in &cfg.profiles {
         p.validate()?;
+        ensure!(p.region == store.region, "cross-region weight placement");
         ensure!(names.insert(&p.name), "duplicate placement profile");
     }
     ensure!(
@@ -50,6 +65,7 @@ pub async fn run(path: &Path) -> Result<()> {
     ensure!(leader, "another batch controller owns this ledger");
     let g = Arc::new(Gateway {
         db,
+        staging,
         profiles: cfg.profiles,
         principals: cfg.principals,
         storage: cfg.storage,
@@ -237,14 +253,22 @@ async fn sync(
 }
 async fn deliveries(g: &Gateway) -> Result<()> {
     let mut tick = interval(StdDuration::from_secs(5));
+    let cleanup = g.storage.artifact_root.join(".cleanup");
+    fs::create_dir_all(&cleanup).await?;
     loop {
         tick.tick().await;
+        // A crash or failed DELETE after mark_delivered must not leak staging.
+        let mut pending = Vec::new();
+        let mut entries = fs::read_dir(&cleanup).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            pending.push(entry.file_name().to_string_lossy().into_owned());
+        }
         let rows =
             g.db.raw()
                 .query(
                     "select id,lease_owner from infernix_workload_jobs
-             where state='succeeded' and delivered_at is null and 'lane-c'=any(requirements)",
-                    &[],
+             where state='succeeded' and (delivered_at is null or id=any($1)) and 'lane-c'=any(requirements)",
+                    &[&pending],
                 )
                 .await?;
         for row in rows {
@@ -259,51 +283,76 @@ async fn deliveries(g: &Gateway) -> Result<()> {
 async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
     let status = g.db.status(id).await?.context("job disappeared")?;
     ensure!(
-        status.state == JobState::Succeeded && status.delivered_at.is_none(),
+        status.state == JobState::Succeeded
+            && status.requirements.contains("lane-c")
+            && result::valid_generation_request_id(id.as_str()),
         "no fenced completion"
     );
-    let staging = g
-        .storage
-        .staging_root
-        .join(id.as_str())
-        .join(status.attempts.to_string());
-    let dest = g.storage.artifact_root.join(id.as_str());
-    let value = status.result.context("missing result")?;
-    let source = staging.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let artifacts = result::retained_artifacts(&value, &source)
-            .map_err(|e| anyhow!("bad retained output: {}", e.code()))?;
-        ensure!(!artifacts.is_empty(), "empty batch output");
-        std::fs::create_dir_all(&dest)?;
-        for artifact in artifacts {
-            let target = dest.join(&artifact.source);
-            if target.try_exists()? {
-                ensure!(
-                    target.symlink_metadata()?.is_file()
-                        && result::sha256_file(&target).is_ok_and(|hash| hash == artifact.sha256),
-                    "conflicting delivered output"
-                );
-                continue;
+    let result: result::AdapterResult =
+        serde_json::from_value(status.result.context("missing result")?)?;
+    result::check_result_document(&result)?;
+    let mut names = BTreeSet::new();
+    ensure!(
+        !result.artifacts.is_empty()
+            && result.validation["state"] != "fail"
+            && result
+                .artifacts
+                .iter()
+                .all(|a| result::valid_source(&a.source)
+                    && names.insert(&a.source)
+                    && digest(&a.sha256)
+                    && a.size <= result::MAX_ARTIFACT_BYTES),
+        "invalid batch artifacts"
+    );
+    let key = |a: &result::Artifact| staging_key(id, status.attempts, &a.source);
+    let root = &g.storage.artifact_root;
+    let cleanup = root.join(".cleanup");
+    let receipt = cleanup.join(id.as_str());
+    if status.delivered_at.is_none() {
+        let dest = root.join(id.as_str());
+        fs::create_dir_all(&dest).await?;
+        ensure!(
+            fs::symlink_metadata(&dest).await?.is_dir(),
+            "invalid delivery directory"
+        );
+        for a in &result.artifacts {
+            let target = dest.join(&a.source);
+            match fs::symlink_metadata(&target).await {
+                Ok(meta) => {
+                    ensure!(
+                        meta.is_file()
+                            && meta.len() == a.size
+                            && tokio::task::spawn_blocking(move || result::sha256_file(&target))
+                                .await??
+                                == a.sha256,
+                        "conflicting delivered output"
+                    );
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
-            let tmp = dest.join(format!(".{}.part", artifact.source));
-            if tmp.try_exists()? {
-                std::fs::remove_file(&tmp)?;
+            let tmp = dest.join(format!(".{}.part", a.source));
+            if fs::try_exists(&tmp).await? {
+                fs::remove_file(&tmp).await?;
             }
-            let mut out = std::fs::File::create_new(&tmp)?;
-            std::io::copy(&mut std::fs::File::open(&artifact.path)?, &mut out)?;
-            ensure!(
-                result::sha256_file(&tmp).is_ok_and(|hash| hash == artifact.sha256),
-                "artifact changed during delivery"
-            );
-            out.sync_all()?;
-            std::fs::rename(tmp, target)?;
+            let mut out = File::create_new(&tmp).await?;
+            g.staging
+                .download(&key(a), &mut out, &a.sha256, Some(a.size))
+                .await?;
+            out.sync_all().await?;
+            fs::rename(tmp, target).await?;
         }
-        std::fs::File::open(dest)?.sync_all()?;
-        Ok(())
-    })
-    .await??;
-    if g.db.mark_delivered(id, worker).await? {
-        remove_staging(&staging);
+        File::open(dest).await?.sync_all().await?;
+        fs::create_dir_all(&cleanup).await?;
+        File::create(&receipt).await?.sync_all().await?;
+        File::open(&cleanup).await?.sync_all().await?;
+        File::open(root).await?.sync_all().await?;
+        ensure!(g.db.mark_delivered(id, worker).await?, "delivery fenced");
     }
+    for a in &result.artifacts {
+        g.staging.delete(&key(a)).await?;
+    }
+    fs::remove_file(receipt).await?;
     Ok(())
 }

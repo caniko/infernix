@@ -94,22 +94,28 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum CommandKind {
     /// Reconcile the PostgreSQL ledger into one-shot cluster Jobs.
-    Controller,
-    /// Publish an immutable weight set to an in-region bucket mount.
+    Controller(weights::StoreArgs),
+    /// Publish an immutable weight set to the in-region object store.
     HydrateWeights {
         #[command(flatten)]
         location: weights::Location,
+        #[command(flatten)]
+        store: weights::StoreArgs,
+        #[arg(long, default_value = "weights")]
+        bucket: String,
         #[arg(long, conflicts_with = "token_file")]
         mirror: Option<PathBuf>,
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
-    /// Copy an already-published set from a bucket mount to a fresh RWO replica.
+    /// Install a published set on this pod's RWO replica.
     InitWeights {
         #[command(flatten)]
         location: weights::Location,
-        #[arg(long)]
-        bucket: PathBuf,
+        #[command(flatten)]
+        store: weights::StoreArgs,
+        #[arg(long, default_value = "weights")]
+        bucket: String,
     },
     /// Verify the marker and all shards offline on the read-only serving mount.
     VerifyWeights(weights::Location),
@@ -120,6 +126,8 @@ enum CommandKind {
         /// Claim at most one batch and exit after the current jobs finish.
         #[arg(long)]
         once: bool,
+        #[command(flatten)]
+        remote: batch::WorkerArgs,
     },
     /// Stop this worker from receiving new leases.
     Drain,
@@ -155,7 +163,7 @@ struct EnqueueArgs {
     max_attempts: u32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Config {
     #[serde(default = "default_database_url_env")]
     database_url_env: String,
@@ -166,10 +174,10 @@ struct Config {
     profiles: Vec<WorkloadProfile>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct WorkerConfig {
     #[serde(skip)]
-    cluster: bool,
+    cluster: Option<Arc<batch::WorkerStore>>,
     id: String,
     #[serde(default)]
     boot_id: Option<String>,
@@ -358,12 +366,15 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     match args.command {
-        CommandKind::Controller => return batch::run(&args.config).await,
+        CommandKind::Controller(store) => return batch::run(&args.config, store).await,
         CommandKind::HydrateWeights {
             location,
+            store,
+            bucket,
             mirror,
             token_file,
         } => {
+            let destination = store.open(&bucket, &location.region)?;
             let source = if let Some(root) = mirror {
                 weights::Source::Mirror(root)
             } else {
@@ -374,12 +385,15 @@ async fn main() -> Result<()> {
                     .build()?;
                 weights::Source::Hub(client, token_file.map(std::fs::read_to_string).transpose()?)
             };
-            return location.install(&args.config, source).await;
+            return location.hydrate(&args.config, source, destination).await;
         }
-        CommandKind::InitWeights { location, bucket } => {
-            return location
-                .install(&args.config, weights::Source::Bucket(bucket))
-                .await;
+        CommandKind::InitWeights {
+            location,
+            store,
+            bucket,
+        } => {
+            let source = store.open(&bucket, &location.region)?;
+            return location.install(&args.config, source).await;
         }
         CommandKind::VerifyWeights(location) => return location.verify(&args.config).await,
         _ => {}
@@ -388,20 +402,20 @@ async fn main() -> Result<()> {
         .with_context(|| format!("read worker config {}", args.config.display()))?;
     let mut config = toml::from_str(&text)
         .with_context(|| format!("parse worker config {}", args.config.display()))?;
-    if let CommandKind::Worker { once: true } = args.command {
-        batch::configure_worker(&mut config, text.as_bytes()).await?;
+    if let CommandKind::Worker { once, remote } = &args.command {
+        batch::configure_worker(&mut config, text.as_bytes(), *once, remote).await?;
     }
     validate_config(&config)?;
     let client = connect(&config).await?;
 
     match args.command {
         CommandKind::Migrate => migrate(&client).await,
-        CommandKind::Worker { once } => run_worker(client, config, once).await,
+        CommandKind::Worker { once, .. } => run_worker(client, config, once).await,
         CommandKind::Drain => drain(&client, &config).await,
         CommandKind::Enqueue(args) => enqueue(&client, args).await,
         CommandKind::Status { job_id } => status(&client, &job_id).await,
         CommandKind::Cancel { job_id } => cancel(&client, &job_id).await,
-        CommandKind::Controller
+        CommandKind::Controller(_)
         | CommandKind::HydrateWeights { .. }
         | CommandKind::InitWeights { .. }
         | CommandKind::VerifyWeights(_) => unreachable!(),
@@ -1274,6 +1288,13 @@ async fn execute_job(
         );
         return Ok(());
     }
+    if let Some(store) = &config.worker.cluster {
+        let transfer = store.fetch_inputs(&job);
+        if let Err(error) = batch::transfer(&client, &config.worker, &lease, transfer).await {
+            fail(&client, &lease, "input_fetch_failed").await?;
+            return Err(error.context("fetch batch inputs"));
+        }
+    }
     let staging = staging_directory(&config, &lease.job_id, lease.attempt);
     let output_directory = staging.join("out");
     let cancel_path = staging.join("CANCEL");
@@ -1476,7 +1497,7 @@ async fn run_adapter(
         }
     }
     command.envs(&adapter.environment);
-    if config.worker.cluster {
+    if config.worker.cluster.is_some() {
         command
             .env_remove(&config.database_url_env)
             .env_remove(&config.worker.hub_token_file_env)
@@ -1938,7 +1959,7 @@ async fn finish_success(
     let validated = if adapter.artifacts {
         match validate_result(&output.stdout, staging) {
             Ok(validated)
-                if config.worker.cluster
+                if config.worker.cluster.is_some()
                     && (validated.artifacts.is_empty()
                         || validated.value["validation"]["state"] == "fail") =>
             {
@@ -1959,25 +1980,16 @@ async fn finish_success(
         None
     };
 
-    let stored = match &validated {
-        Some(validated) if config.worker.cluster => {
-            // The ledger may outlive this pod and its node. Persist every
-            // output and directory entry before committing the verdict.
-            for artifact in &validated.artifacts {
-                tokio::fs::File::open(&artifact.path)
-                    .await?
-                    .sync_all()
-                    .await?;
-                for dir in artifact.path.ancestors().skip(1) {
-                    if !dir.starts_with(&config.worker.staging_root) {
-                        break;
-                    }
-                    tokio::fs::File::open(dir).await?.sync_all().await?;
-                }
+    let stored = match (&validated, &config.worker.cluster) {
+        (Some(validated), Some(store)) => {
+            let upload = store.stage(&lease.job_id, lease.attempt, &validated.artifacts);
+            if let Err(error) = batch::transfer(client, &config.worker, lease, upload).await {
+                fail(client, lease, "staging_upload_failed").await?;
+                return Err(error.context("stage batch outputs"));
             }
             validated.value.clone()
         }
-        Some(validated) => match adapter.delivery_mode {
+        (Some(validated), None) => match adapter.delivery_mode {
             DeliveryMode::Generations => {
                 let (hub_url, generation) = delivery_coordinates(config, &job.payload)?;
                 validated.clone().with_delivery(&hub_url, &generation).value
@@ -2006,7 +2018,7 @@ async fn finish_success(
                     .value
             }
         },
-        None => {
+        (None, _) => {
             if output.stdout.is_empty() {
                 json!({"status": "completed"})
             } else {
@@ -2035,14 +2047,13 @@ async fn finish_success(
         warn!(
             job = %lease.job_id.as_str(),
             cancel_requested,
-            "completion was fenced; nothing is uploaded"
+            "completion was fenced; nothing will be delivered"
         );
         return Ok(());
     }
 
-    // The CPU controller resumes delivery from this attempt's durable volume.
-    // It may already be the only live process when the next instruction runs.
-    if config.worker.cluster {
+    // Only the controller delivers the winning attempt from object storage.
+    if config.worker.cluster.is_some() {
         return Ok(());
     }
     if let Some(validated) = &validated {
@@ -2290,6 +2301,9 @@ async fn finish_pending_deliveries(
     worker: &WorkerId,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<usize> {
+    if config.worker.cluster.is_some() {
+        return Ok(0);
+    }
     // A stalled database must not hold a stopping worker past TimeoutStopSec.
     if *shutdown.borrow() {
         return Ok(0);

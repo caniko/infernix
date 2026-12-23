@@ -37,22 +37,6 @@
       inputs.rust-overlay.follows = "rust-overlay";
     };
 
-    openpencil = {
-      # Consume the dependent integration branch until the minimal flake PR
-      # lands; this branch contains the manifest/runtime surface.
-      url = "github:caniko/openpencil/agent/openpencil-integration-publish";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.flake-parts.follows = "flake-parts";
-      inputs.rs-harbor.follows = "harbor-rs";
-      inputs.py-harbor.follows = "harbor-py";
-      inputs.crane.follows = "harbor-rs/crane";
-      inputs.rust-overlay.follows = "rust-overlay";
-      inputs.nix-pklx.inputs.harbor-rs.follows = "harbor-rs";
-      inputs.nix-pklx.inputs.plinth.follows = "plinth";
-      inputs.nix-pklx.inputs.crane.follows = "harbor-rs/crane";
-      inputs.nix-pklx.inputs.rust-overlay.follows = "rust-overlay";
-    };
-
     rust-overlay.follows = "harbor-rs/rust-overlay";
 
     harbor-py = {
@@ -71,7 +55,6 @@
     harbor-rs,
     harbor-py,
     fleetix,
-    openpencil,
     rust-overlay,
   }: let
     # infernix's outputs serve AI/ML hosts with discrete GPUs (CUDA on
@@ -117,6 +100,7 @@
       craneLib.buildPackage (commonArgs
         // {
           inherit cargoArtifacts;
+          meta = (commonArgs.meta or {}) // {mainProgram = packageName;};
         });
 
     mkLbPackageWithCrane = pkgs:
@@ -192,7 +176,6 @@
           animationPrefetchScript = ./lib/animation-prefetch.sh;
           modelCatalog = import ./lib/model-catalog.nix {inherit (nixpkgs) lib;};
           colibriPackaging = import ./lib/colibri-packaging.nix {inherit (nixpkgs) lib;};
-          openpencilSupport = true;
         };
 
         nixosModules = {
@@ -254,16 +237,6 @@
           # Opt-in sub-module that writes programs.visual-rubric.* from the
           # services.infernix.visual-rubric outputs.
           visualRubric = import ./modules/home-manager/visual-rubric-programs.nix;
-          openpencil = {...}: {
-            imports = [
-              fleetix.homeModules.mcp
-              ./modules/home-manager/harnesses.nix
-              ./modules/home-manager/mcp.nix
-              ./modules/home-manager/openpencil.nix
-            ];
-            _module.args.infernixOpenPencil = openpencil;
-            _module.args.infernixFleetixLib = fleetix.lib;
-          };
         };
 
         packages = forAllPackageSystems (system: let
@@ -930,190 +903,6 @@
                 ${ponytailSample.config.home.activation.infernixPonytail.data}
                 ${ponytailSample.config.home.activation.infernixPonytail.data}
               '';
-              openpencilFixturePackage = pkgs.runCommand "openpencil-fixture" {} ''
-                mkdir -p "$out/bin" "$out/share/openpencil"
-                printf '#!/bin/sh\n' > "$out/bin/openpencil-desktop"
-                chmod +x "$out/bin/openpencil-desktop"
-                printf '{"version":"fixture","children":[]}\n' > "$out/share/openpencil/default.op"
-              '';
-              openpencilFixture = {
-                lib.integrationManifest = {
-                  integration = {
-                    packages.prebuiltRuntime = "runtime-prebuilt";
-                    executables.desktop = "openpencil-desktop";
-                    documentTemplate = "share/openpencil/default.op";
-                    harnesses = {
-                      claude = {
-                        format = "json";
-                        configPath = "~/.claude.json";
-                        serverKey = "openpencil";
-                      };
-                      codex = {
-                        format = "toml";
-                        configPath = "~/.codex/config.toml";
-                        serverKey = "openpencil";
-                      };
-                      hermes = {
-                        format = "nix";
-                        configPath = "";
-                        serverKey = "openpencil";
-                      };
-                    };
-                  };
-                };
-                packages.${system}.runtime-prebuilt = openpencilFixturePackage;
-              };
-              openpencilFixtureModules = [
-                fleetix.homeModules.mcp
-                {_module.args.infernixFleetixLib = fleetix.lib;}
-                ./modules/home-manager/harnesses.nix
-                ./modules/home-manager/mcp.nix
-                ./modules/home-manager/openpencil.nix
-              ];
-              openpencilSample = home-manager.lib.homeManagerConfiguration {
-                inherit pkgs;
-                modules =
-                  openpencilFixtureModules
-                  ++ [
-                    {
-                      _module.args.infernixOpenPencil = openpencilFixture;
-                      home = {
-                        username = "tester";
-                        homeDirectory = "/home/tester";
-                        stateVersion = "24.11";
-                      };
-                      xdg.enable = true;
-                      services.infernix.openpencil = {
-                        enable = true;
-                        document = "/tmp/infernix-openpencil-fixture/agent.op";
-                      };
-                      services.infernix.mcp.servers.extra = {
-                        command = "/bin/extra-mcp";
-                        key = "extra";
-                        harnesses = ["claude"];
-                      };
-                    }
-                  ];
-              };
-              openpencilForceSample = home-manager.lib.homeManagerConfiguration {
-                inherit pkgs;
-                modules =
-                  openpencilFixtureModules
-                  ++ [
-                    {
-                      _module.args.infernixOpenPencil = openpencilFixture;
-                      home = {
-                        username = "tester";
-                        homeDirectory = "/home/tester";
-                        stateVersion = "24.11";
-                      };
-                      xdg.enable = true;
-                      services.infernix.openpencil.enable = true;
-                      services.infernix.openpencil.document = "/tmp/infernix-openpencil-force/agent.op";
-                      services.infernix.harnesses.codex.mode = "force";
-                    }
-                  ];
-              };
-              openpencilOffSample = home-manager.lib.homeManagerConfiguration {
-                inherit pkgs;
-                modules =
-                  openpencilFixtureModules
-                  ++ [
-                    {
-                      _module.args.infernixOpenPencil = openpencilFixture;
-                      home = {
-                        username = "tester";
-                        homeDirectory = "/home/tester";
-                        stateVersion = "24.11";
-                      };
-                      xdg.enable = true;
-                      services.infernix.openpencil.enable = true;
-                      services.infernix.openpencil.document = "/tmp/infernix-openpencil-off/agent.op";
-                      services.infernix.harnesses.claude.mode = "off";
-                    }
-                  ];
-              };
-              reconcileMcp = sample: ''
-                ${pkgs.jq}/bin/jq '.targets |= map(.path |= sub("^/home/tester"; env.HOME))' \
-                  ${pkgs.writeText "infernix-mcp-fixture.json" (builtins.toJSON sample.config.fleetix.mcp.manifest)} > "$HOME/mcp-plan.json"
-                ${fleetix.packages.${system}.fleetixCrate}/bin/fleetix mcp \
-                  --manifest "$HOME/mcp-plan.json" --state "$HOME/.local/state/fleetix/mcp.json" > "$HOME/mcp-report.json"
-              '';
-              openpencilActivation = pkgs.writeShellScript "infernix-openpencil-activation" ''
-                set -eu
-                export HOME="$TMPDIR/openpencil-home"
-                export XDG_STATE_HOME="$HOME/.local/state"
-                rm -rf "$HOME"
-                rm -rf /tmp/infernix-openpencil-fixture
-                mkdir -p "$HOME/bin" "$HOME/.local/state" "$HOME/.codex"
-                printf '#!/bin/sh\n' > "$HOME/bin/claude"
-                chmod +x "$HOME/bin/claude"
-                cp "$HOME/bin/claude" "$HOME/bin/codex"
-                printf '%s\n' '{"keep":true}' > "$HOME/.claude.json"
-                printf '%s\n' '[settings]' 'keep = true' > "$HOME/.codex/config.toml"
-                printf '%s\n' '[mcp_servers.keep]' 'command = "/bin/keep-mcp"' >> "$HOME/.codex/config.toml"
-                export PATH="$HOME/bin:$PATH"
-                ${openpencilSample.config.home.activation.infernixOpenPencil.data}
-                ${reconcileMcp openpencilSample}
-                ${pkgs.jq}/bin/jq -e '.keep == true and .mcpServers.openpencil.command == "${openpencilFixturePackage}/bin/openpencil-desktop" and .mcpServers.extra.command == "/bin/extra-mcp"' "$HOME/.claude.json"
-                ${pkgs.jq}/bin/jq -e '.configured | index("claude")' "$HOME/mcp-report.json"
-                ${pkgs.jq}/bin/jq -e '.targets | map(.name) | index("hermes") == null' "$HOME/mcp-plan.json"
-                grep -Fq 'keep = true' "$HOME/.codex/config.toml"
-                grep -Fq '[mcp_servers.keep]' "$HOME/.codex/config.toml"
-                grep -Fq '[mcp_servers.openpencil]' "$HOME/.codex/config.toml"
-                grep -Fq 'openpencil-desktop' "$HOME/.codex/config.toml"
-                ! grep -Fq '[mcpServers.openpencil]' "$HOME/.codex/config.toml"
-                test ! -e "$HOME/.codex/config.toml.bak"
-                before="$(sha256sum "$HOME/.claude.json")"
-                ${openpencilSample.config.home.activation.infernixOpenPencil.data}
-                ${reconcileMcp openpencilSample}
-                test "$before" = "$(sha256sum "$HOME/.claude.json")"
-              '';
-              openpencilForceActivation = pkgs.writeShellScript "infernix-openpencil-force-activation" ''
-                set -eu
-                export HOME="$TMPDIR/openpencil-force-home"
-                export XDG_STATE_HOME="$HOME/.local/state"
-                rm -rf "$HOME"
-                rm -rf /tmp/infernix-openpencil-force
-                mkdir -p "$HOME/.local/state"
-                export PATH="${pkgs.coreutils}/bin:$HOME/bin"
-                ${openpencilForceSample.config.home.activation.infernixOpenPencil.data}
-                ${reconcileMcp openpencilForceSample}
-                ${pkgs.gnugrep}/bin/grep -Fq 'openpencil-desktop' "$HOME/.codex/config.toml"
-                ${pkgs.jq}/bin/jq -e '.configured | index("codex")' "$HOME/mcp-report.json"
-              '';
-              openpencilOffActivation = pkgs.writeShellScript "infernix-openpencil-off-activation" ''
-                set -eu
-                export HOME="$TMPDIR/openpencil-off-home"
-                export XDG_STATE_HOME="$HOME/.local/state"
-                rm -rf "$HOME"
-                rm -rf /tmp/infernix-openpencil-off
-                mkdir -p "$HOME/bin" "$HOME/.local/state"
-                printf '#!/bin/sh\n' > "$HOME/bin/claude"
-                chmod +x "$HOME/bin/claude"
-                export PATH="$HOME/bin:$PATH"
-                ${openpencilOffSample.config.home.activation.infernixOpenPencil.data}
-                ${reconcileMcp openpencilOffSample}
-                ${pkgs.jq}/bin/jq -e '.configured | index("claude") == null' "$HOME/mcp-report.json"
-                test ! -e "$HOME/.claude.json"
-              '';
-              openpencilMalformedActivation = pkgs.writeShellScript "infernix-openpencil-malformed-activation" ''
-                set -eu
-                export HOME="$TMPDIR/openpencil-malformed-home"
-                export XDG_STATE_HOME="$HOME/.local/state"
-                rm -rf "$HOME" /tmp/infernix-openpencil-fixture
-                mkdir -p "$HOME/bin" "$HOME/.local/state"
-                printf '#!/bin/sh\n' > "$HOME/bin/claude"
-                chmod +x "$HOME/bin/claude"
-                printf '%s\n' '{' > "$HOME/.claude.json"
-                export PATH="$HOME/bin:$PATH"
-                ${openpencilSample.config.home.activation.infernixOpenPencil.data}
-                if ( ${reconcileMcp openpencilSample} ); then
-                  echo "malformed JSON unexpectedly succeeded" >&2
-                  exit 1
-                fi
-                test "$(cat "$HOME/.claude.json")" = "{"
-              '';
               modelCatalogSample = {
                 models = {
                   qwen3-vl-8b = {
@@ -1509,16 +1298,6 @@
                   grep -Fq 'source = "/tmp/infernix-ponytail-fixture"' "$TMPDIR/ponytail-home/.codex/config.toml"
                   touch "$out"
                 '';
-
-              openpencil-mcp = pkgs.runCommand "infernix-openpencil-mcp-check" {} ''
-                test "${openpencilSample.config.services.infernix.mcp.resolvedServers.openpencil.command}" = "${openpencilFixturePackage}/bin/openpencil-desktop"
-                test "${builtins.elemAt openpencilSample.config.services.infernix.mcp.resolvedServers.openpencil.args 0}" = "--mcp"
-                ${openpencilActivation}
-                ${openpencilForceActivation}
-                ${openpencilOffActivation}
-                ${openpencilMalformedActivation}
-                touch "$out"
-              '';
 
               mcp-adapters = assert import ./tests/mcp.nix {
                 inherit pkgs fleetix;

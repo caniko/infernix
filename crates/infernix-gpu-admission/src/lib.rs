@@ -59,8 +59,9 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn run(self) -> Result<()> {
-        self.command.run(self.json)
+    /// Run the standalone CLI, returning its exit code to the caller.
+    pub fn run(self) -> Result<i32> {
+        self.command.run(Path::new(DEFAULT_STATE_DIR), self.json)
     }
 }
 
@@ -76,20 +77,27 @@ pub enum GpuAdmissionCmd {
     Status(StatusArgs),
 }
 
+/// Run a parsed command with a host-specific fallback for `--state-dir`.
+/// Returns zero on success or [`DENIED_EXIT`] when a worker must retry.
+pub fn run_with_default_state_dir(cmd: GpuAdmissionCmd, default_state_dir: &Path) -> Result<i32> {
+    cmd.run(default_state_dir, false)
+}
+
 impl GpuAdmissionCmd {
-    pub fn run(self, json: bool) -> Result<()> {
+    fn run(self, default_state_dir: &Path, json: bool) -> Result<i32> {
         match self {
-            Self::Probe(args) => args.run(json),
-            Self::Check(args) => args.run(),
-            Self::Override(args) => args.run(),
-            Self::Status(args) => args.run(json),
+            Self::Probe(args) => args.run(default_state_dir, json)?,
+            Self::Check(args) => return args.run(default_state_dir),
+            Self::Override(args) => args.run(default_state_dir)?,
+            Self::Status(args) => args.run(default_state_dir, json)?,
         }
+        Ok(0)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
-    /// /proc/<pid>/fdinfo DRM clients (amdgpu, i915, xe)
+    /// `/proc/<pid>/fdinfo` DRM clients (amdgpu, i915, xe)
     Fdinfo,
     /// nvidia-smi process monitoring (proprietary driver, no DRM fdinfo)
     #[value(name = "nvidia-smi")]
@@ -135,8 +143,8 @@ pub struct ProbeArgs {
     #[arg(long, default_value_t = DEFAULT_SAMPLE_MS, value_parser = clap::value_parser!(u64).range(100..=60_000))]
     pub sample_ms: u64,
     /// Directory holding the verdict and override files
-    #[arg(long, default_value = DEFAULT_STATE_DIR)]
-    pub state_dir: PathBuf,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
     /// Measure and publish once instead of looping
     #[arg(long)]
     pub once: bool,
@@ -150,12 +158,10 @@ impl ProbeArgs {
         }
     }
 
-    fn run(self, json: bool) -> Result<()> {
-        loop {
-            let verdict = self.cycle();
-            write_verdict(&self.state_dir, &verdict)?;
+    fn run(self, default_state_dir: &Path, json: bool) -> Result<()> {
+        self.run_with(default_state_dir, |verdict| {
             if json {
-                println!("{}", serde_json::to_string(&verdict)?);
+                println!("{}", serde_json::to_string(verdict)?);
             } else {
                 println!(
                     "{} {}: {}",
@@ -164,6 +170,21 @@ impl ProbeArgs {
                     verdict.reason
                 );
             }
+            Ok(())
+        })
+    }
+
+    /// Publish each measurement before passing it to the caller's renderer.
+    pub fn run_with(
+        self,
+        default_state_dir: &Path,
+        mut emit: impl FnMut(&Verdict) -> Result<()>,
+    ) -> Result<()> {
+        let state_dir = self.state_dir.as_deref().unwrap_or(default_state_dir);
+        loop {
+            let verdict = self.cycle();
+            write_verdict(state_dir, &verdict)?;
+            emit(&verdict)?;
             if self.once {
                 return Ok(());
             }
@@ -209,8 +230,8 @@ pub struct CheckArgs {
     #[arg(long)]
     pub device: String,
     /// Directory holding the verdict and override files
-    #[arg(long, default_value = DEFAULT_STATE_DIR)]
-    pub state_dir: PathBuf,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
     /// Treat a verdict older than this many seconds as missing
     #[arg(long, default_value_t = DEFAULT_MAX_AGE_SECS, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pub max_age_secs: u64,
@@ -223,23 +244,19 @@ pub struct CheckArgs {
 }
 
 impl CheckArgs {
-    fn run(self) -> Result<()> {
-        let (admit, line) = self.judge()?;
+    fn run(self, default_state_dir: &Path) -> Result<i32> {
+        let (admit, line) = self.judge(default_state_dir)?;
         println!("{line}");
-        if !admit {
-            std::process::exit(DENIED_EXIT);
-        }
-        Ok(())
+        Ok(if admit { 0 } else { DENIED_EXIT })
     }
 
     /// The single line a worker sees, plus whether it may proceed.
-    pub(crate) fn judge(&self) -> Result<(bool, String)> {
-        if let Some(until) =
-            override_until(&device_path(&self.state_dir, &self.device, "override")?)?
-        {
+    fn judge(&self, default_state_dir: &Path) -> Result<(bool, String)> {
+        let state_dir = self.state_dir.as_deref().unwrap_or(default_state_dir);
+        if let Some(until) = override_until(&device_path(state_dir, &self.device, "override")?)? {
             return Ok((true, format!("admit: operator override {until}")));
         }
-        let path = device_path(&self.state_dir, &self.device, "json")?;
+        let path = device_path(state_dir, &self.device, "json")?;
         let stale = |detail: String| {
             (
                 false,
@@ -365,17 +382,18 @@ pub struct OverrideArgs {
     #[arg(long)]
     pub clear: bool,
     /// Directory holding the verdict and override files
-    #[arg(long, default_value = DEFAULT_STATE_DIR)]
-    pub state_dir: PathBuf,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
 }
 
 impl OverrideArgs {
-    fn run(self) -> Result<()> {
+    fn run(self, default_state_dir: &Path) -> Result<()> {
         ensure!(
             is_root(),
             "gpu admission overrides are root-owned; rerun with sudo"
         );
-        let path = device_path(&self.state_dir, &self.device, "override")?;
+        let state_dir = self.state_dir.as_deref().unwrap_or(default_state_dir);
+        let path = device_path(state_dir, &self.device, "override")?;
         if self.clear {
             match std::fs::remove_file(&path) {
                 Ok(()) => println!("override cleared for {}", self.device),
@@ -415,14 +433,21 @@ pub struct StatusArgs {
     #[arg(long)]
     pub device: String,
     /// Directory holding the verdict and override files
-    #[arg(long, default_value = DEFAULT_STATE_DIR)]
-    pub state_dir: PathBuf,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
 }
 
 impl StatusArgs {
-    fn run(self, json: bool) -> Result<()> {
-        let verdict = read_verdict(&device_path(&self.state_dir, &self.device, "json")?)?;
-        let over = override_until(&device_path(&self.state_dir, &self.device, "override")?)?;
+    /// Read the cached verdict and active override without requesting a probe.
+    pub fn read(&self, default_state_dir: &Path) -> Result<(Option<Verdict>, Option<String>)> {
+        let state_dir = self.state_dir.as_deref().unwrap_or(default_state_dir);
+        let verdict = read_verdict(&device_path(state_dir, &self.device, "json")?)?;
+        let over = override_until(&device_path(state_dir, &self.device, "override")?)?;
+        Ok((verdict, over))
+    }
+
+    fn run(self, default_state_dir: &Path, json: bool) -> Result<()> {
+        let (verdict, over) = self.read(default_state_dir)?;
         if json {
             println!(
                 "{}",

@@ -98,7 +98,7 @@ installation policy in canix.
 ### Harness auto-configuration
 
 The default module imports `fleetix.homeModules.mcp`. Use `fleetix.mcp` for
-new integrations; generic adapters don't need OpenPencil.
+new integrations.
 `services.infernix.mcp.servers` and harness `auto`/`force`/`off` remain
 compatibility shims. For new integrations:
 
@@ -128,8 +128,6 @@ migration adoption, and cleanup.
 
 Additional opt-in Home Manager modules:
 
-- **`homeModules.openpencil`** — registers the legacy OpenPencil MCP server
-  through Fleetix's independent harness catalogue.
 - **`homeModules.opencode`** — writes OpenCode's provider/model settings from
   the shared catalog.
 - **`homeModules.claude-code`** — installs Claude Code and Claude Code Router,

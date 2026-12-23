@@ -747,12 +747,40 @@ fn write_test_verdict(dir: &Path, device: &str, admit: bool, age_secs: i64, boot
 fn check(dir: &Path, device: &str) -> (bool, String) {
     let args = CheckArgs {
         device: device.into(),
-        state_dir: dir.to_path_buf(),
+        state_dir: None,
         max_age_secs: 60,
         socket: None,
         timeout_secs: 8,
     };
-    args.judge().unwrap()
+    args.judge(dir).unwrap()
+}
+
+#[test]
+fn embedded_check_returns_denial_and_respects_explicit_state_dir() {
+    let empty = TempDir::new();
+    let ready = TempDir::new();
+    verdict_file(ready.path(), "gpu", true, 0);
+    let check = || Cli::parse_from(["gate", "check", "--device", "gpu"]).command;
+    assert_eq!(
+        run_with_default_state_dir(check(), empty.path()).unwrap(),
+        75
+    );
+    assert_eq!(
+        run_with_default_state_dir(check(), ready.path()).unwrap(),
+        0
+    );
+    let explicit = Cli::parse_from([
+        "gate",
+        "check",
+        "--device",
+        "gpu",
+        "--state-dir",
+        empty.path().to_str().unwrap(),
+    ]);
+    assert_eq!(
+        run_with_default_state_dir(explicit.command, ready.path()).unwrap(),
+        75
+    );
 }
 
 #[test]
@@ -855,12 +883,12 @@ fn socket_failure_never_reuses_a_cached_admit() {
     verdict_file(dir.path(), device, true, 0);
     let args = CheckArgs {
         device: device.into(),
-        state_dir: dir.path().into(),
+        state_dir: None,
         max_age_secs: 60,
         socket: Some(dir.path().join("missing.sock")),
         timeout_secs: 8,
     };
-    let (admit, line) = args.judge().unwrap();
+    let (admit, line) = args.judge(dir.path()).unwrap();
     assert!(!admit, "{line}");
     assert!(
         line.starts_with("deny: no fresh GPU admission verdict"),
@@ -871,7 +899,10 @@ fn socket_failure_never_reuses_a_cached_admit() {
         "forever\n",
     )
     .unwrap();
-    assert!(args.judge().unwrap().0, "an override must not need a probe");
+    assert!(
+        args.judge(dir.path()).unwrap().0,
+        "an override must not need a probe"
+    );
 }
 
 #[test]

@@ -30,6 +30,7 @@ struct Observation {
     at: Instant,
     health: ProviderHealth,
     access: Access,
+    served_model: String,
 }
 pub struct Snapshot {
     observations: BTreeMap<String, BTreeMap<Capability, Observation>>,
@@ -38,6 +39,8 @@ pub struct Snapshot {
     pub pod: Option<(Instant, bool)>,
     pub hinted: Option<Instant>,
     pub failed: Option<Instant>,
+    ready_epoch: u64,
+    verified_epoch: BTreeMap<(String, Capability), u64>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -48,11 +51,13 @@ impl Default for Snapshot {
             pod: None,
             hinted: None,
             failed: None,
+            ready_epoch: 0,
+            verified_epoch: BTreeMap::new(),
         }
     }
 }
 impl Snapshot {
-    pub fn decision(&self, model: &ModelConfig, cap: Capability) -> Decision {
+    pub fn decision(&self, model: &ModelConfig, cap: Capability, is_cluster: bool) -> Decision {
         let Some(obs) = self
             .observations
             .get(&model.id)
@@ -68,14 +73,24 @@ impl Snapshot {
             Access::Unavailable => return Decision::Unavailable,
             Access::Granted => {}
         }
+        if is_cluster && self.pod.is_none_or(|(time, _)| time.elapsed() >= TTL) {
+            return Decision::Unavailable;
+        }
+        if matches!(
+            obs.health,
+            ProviderHealth::Unobserved | ProviderHealth::Degraded
+        ) {
+            return Decision::Unavailable;
+        }
         if self.draining {
             return Decision::Cold;
         }
         match obs.health {
             ProviderHealth::Healthy
-                if self
-                    .pod
-                    .is_none_or(|(time, ready)| ready && time.elapsed() < TTL) =>
+                if !is_cluster
+                    || self
+                        .pod
+                        .is_some_and(|(time, ready)| ready && time.elapsed() < TTL) =>
             {
                 Decision::Ready
             }
@@ -86,14 +101,38 @@ impl Snapshot {
         }
     }
     pub fn pod_status(&mut self, ready: bool) {
-        self.pod = Some((Instant::now(), ready));
-        if !ready {
+        let was_ready = self.pod.is_some_and(|(_, r)| r);
+        if ready {
+            if !was_ready {
+                self.ready_epoch = self.ready_epoch.wrapping_add(1).max(1);
+            }
+            self.pod = Some((Instant::now(), true));
+        } else {
+            self.verified_epoch.clear();
+            self.pod = Some((Instant::now(), false));
             for obs in self.observations.values_mut() {
                 for entry in obs.values_mut() {
                     entry.health = ProviderHealth::Offline;
                 }
             }
         }
+    }
+    pub fn pod_unobserved(&mut self) {
+        self.pod = None;
+        self.verified_epoch.clear();
+        for obs in self.observations.values_mut() {
+            for entry in obs.values_mut() {
+                entry.health = ProviderHealth::Unobserved;
+            }
+        }
+    }
+    pub fn served_model(&self, model: &ModelConfig, cap: Capability) -> String {
+        self.observations
+            .get(&model.id)
+            .and_then(|caps| caps.get(&cap))
+            .map(|o| o.served_model.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| model.name.clone())
     }
 }
 impl ModelConfig {
@@ -123,42 +162,73 @@ impl ModelConfig {
 }
 
 pub fn start(state: &AppState) -> Result<()> {
-    let client = Client::builder()
+    let liveness_client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1200))
         .build()?;
-    let state = state.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            refresh(&state, &client).await;
-        }
-    });
+    let probe_client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    for backend in state.backends.iter().cloned() {
+        let state = state.clone();
+        let liveness_client = liveness_client.clone();
+        let probe_client = probe_client.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                refresh_backend(&state, &liveness_client, &probe_client, &backend).await;
+            }
+        });
+    }
     Ok(())
 }
-pub async fn refresh(state: &AppState, client: &Client) {
+async fn refresh_backend(
+    state: &AppState,
+    liveness_client: &Client,
+    probe_client: &Client,
+    backend: &Backend,
+) {
     let mut tasks = Vec::new();
-    for backend in state.backends.iter() {
-        for model in &backend.cfg.models {
-            for &cap in &model.capabilities {
-                tasks.push(observe(state, client, backend, model, cap));
-            }
+    for model in &backend.cfg.models {
+        for &cap in &model.capabilities {
+            tasks.push(observe(
+                state,
+                liveness_client,
+                probe_client,
+                backend,
+                model,
+                cap,
+            ));
         }
     }
     join_all(tasks).await;
 }
-async fn observe(state: &AppState, client: &Client, b: &Backend, m: &ModelConfig, cap: Capability) {
-    let at = Instant::now();
+pub async fn refresh(state: &AppState, client: &Client) {
+    let tasks = state
+        .backends
+        .iter()
+        .map(|backend| refresh_backend(state, client, client, backend));
+    join_all(tasks).await;
+}
+async fn observe(
+    state: &AppState,
+    liveness_client: &Client,
+    probe_client: &Client,
+    b: &Backend,
+    m: &ModelConfig,
+    cap: Capability,
+) {
     let access = match (&b.cfg.cluster, &state.hub) {
-        (Some(d), Some(hub)) => hub.permit(client, b, d, m, cap).await,
+        (Some(d), Some(hub)) => hub.permit(liveness_client, b, d, m, cap).await,
         (Some(_), None) => Access::Unavailable,
         (None, _) => Access::Granted,
     };
-    let eligible = {
+    let (eligible, epoch, already_verified) = {
         let s = b.snapshot.lock().unwrap();
-        if s.draining {
+        let eligible = if s.draining {
             Err(ProviderHealth::Draining)
         } else if b.cfg.cluster.is_none() {
             Ok(())
@@ -173,31 +243,74 @@ async fn observe(state: &AppState, client: &Client, b: &Backend, m: &ModelConfig
                 }
                 _ => Err(ProviderHealth::Unobserved),
             }
-        }
+        };
+        let verified = s.ready_epoch != 0
+            && s.verified_epoch
+                .get(&(m.id.clone(), cap))
+                .is_some_and(|&e| e == s.ready_epoch);
+        (eligible, s.ready_epoch, verified)
     };
+    let mut served_model = m.name.clone();
+    let mut verified_now = false;
+    let mut clear_verified = false;
     let health = if access != Access::Granted || !m.accepts(cap, &Value::Null) {
         ProviderHealth::Unobserved
     } else if let Err(h) = eligible {
         h
-    } else if matches!(
-        tokio::time::timeout(Duration::from_millis(1550), probe(client, b, m, cap)).await,
-        Ok(Ok(true))
-    ) {
-        ProviderHealth::Healthy
     } else {
-        debug!(provider = b.cfg.id, "backend capability probe failed");
-        ProviderHealth::Degraded
+        match tokio::time::timeout(
+            Duration::from_millis(1550),
+            probe_liveness(liveness_client, b, m),
+        )
+        .await
+        {
+            Ok(Ok(Some(served))) => {
+                served_model = served.clone();
+                if b.cfg.cluster.is_none() || already_verified {
+                    ProviderHealth::Healthy
+                } else if matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        probe_capability(probe_client, b, &served, m, cap),
+                    )
+                    .await,
+                    Ok(Ok(true))
+                ) {
+                    verified_now = true;
+                    ProviderHealth::Healthy
+                } else {
+                    debug!(provider = b.cfg.id, "backend capability probe failed");
+                    ProviderHealth::Degraded
+                }
+            }
+            _ => {
+                clear_verified = true;
+                debug!(provider = b.cfg.id, "backend liveness probe failed");
+                ProviderHealth::Degraded
+            }
+        }
     };
+    let at = Instant::now();
     let mut s = b.snapshot.lock().unwrap();
-    s.observations
-        .entry(m.id.clone())
-        .or_default()
-        .insert(cap, Observation { at, health, access });
+    if clear_verified {
+        s.verified_epoch.remove(&(m.id.clone(), cap));
+    } else if verified_now && s.ready_epoch == epoch && !s.draining {
+        s.verified_epoch.insert((m.id.clone(), cap), epoch);
+    }
+    s.observations.entry(m.id.clone()).or_default().insert(
+        cap,
+        Observation {
+            at,
+            health,
+            access,
+            served_model,
+        },
+    );
 }
 
 // A real PNG (1x1), never caller input.
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-async fn probe(client: &Client, b: &Backend, m: &ModelConfig, cap: Capability) -> Result<bool> {
+async fn probe_liveness(client: &Client, b: &Backend, m: &ModelConfig) -> Result<Option<String>> {
     let base = b.cfg.base_url.trim_end_matches('/');
     let health = client
         .get(&b.cfg.health_url)
@@ -210,7 +323,7 @@ async fn probe(client: &Client, b: &Backend, m: &ModelConfig, cap: Capability) -
             .or_else(|| doc.get("health"))
             .is_some_and(|v| !matches!(v.as_str(), Some("ok" | "healthy" | "Healthy" | "ready")))
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let models: Value = client
@@ -220,15 +333,35 @@ async fn probe(client: &Client, b: &Backend, m: &ModelConfig, cap: Capability) -
         .error_for_status()?
         .json()
         .await?;
-    if !models["data"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["id"] == m.name
-                && (m.revision.is_empty() || row["revision"] == m.revision)
-                && row.get("quantization").is_none_or(|q| q == &m.quantization)
+    let expected_at_rev = format!("{}@{}", m.name, m.revision);
+    let matched = models["data"].as_array().and_then(|rows| {
+        rows.iter().find_map(|row| {
+            let id = row["id"].as_str()?;
+            let quant_ok = row
+                .get("quantization")
+                .is_none_or(|q| m.quantization.is_empty() || q == &m.quantization);
+            if !quant_ok {
+                return None;
+            }
+            if m.revision.is_empty() {
+                (id == m.name).then(|| id.to_owned())
+            } else if let Some(rev) = row.get("revision") {
+                (id == m.name && rev == &m.revision).then(|| id.to_owned())
+            } else {
+                (id == expected_at_rev).then(|| id.to_owned())
+            }
         })
-    }) {
-        return Ok(false);
-    }
+    });
+    Ok(matched)
+}
+async fn probe_capability(
+    client: &Client,
+    b: &Backend,
+    served_model: &str,
+    m: &ModelConfig,
+    cap: Capability,
+) -> Result<bool> {
+    let base = b.cfg.base_url.trim_end_matches('/');
     let (path, body) = match cap {
         Capability::Chat | Capability::Vision => {
             let content = if cap == Capability::Vision {
@@ -238,16 +371,16 @@ async fn probe(client: &Client, b: &Backend, m: &ModelConfig, cap: Capability) -
             };
             (
                 "chat/completions",
-                json!({"model":m.name,"messages":[{"role":"user","content":content}],"max_tokens":1,"stream":false}),
+                json!({"model":served_model,"messages":[{"role":"user","content":content}],"max_tokens":1,"stream":false}),
             )
         }
         Capability::Embeddings => (
             "embeddings",
-            json!({"model":m.name,"input":"infernix probe"}),
+            json!({"model":served_model,"input":"infernix probe"}),
         ),
         Capability::Rerank => (
             "rerank",
-            json!({"model":m.name,"query":"infernix probe","documents":["probe"]}),
+            json!({"model":served_model,"query":"infernix probe","documents":["probe"]}),
         ),
     };
     let result: Value = client

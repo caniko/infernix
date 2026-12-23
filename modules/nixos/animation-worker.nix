@@ -11,6 +11,26 @@
 }: let
   cfg = config.services.infernix.animationWorker;
   assembleDatabaseEnv = cfg.databaseUrlFile == null;
+  isLocalDbHost = host:
+    lib.hasPrefix "/" host || host == "127.0.0.1" || host == "::1";
+  useLocalProxy =
+    assembleDatabaseEnv
+    && cfg.databaseHost != null
+    && !(isLocalDbHost cfg.databaseHost);
+  proxySocketDir = "/run/infernix-workload-db-proxy";
+  proxySocketPath = "${proxySocketDir}/.s.PGSQL.${toString cfg.databasePort}";
+  proxyUpstreamTarget =
+    if cfg.databaseHost != null && lib.hasInfix ":" cfg.databaseHost
+    then "[${cfg.databaseHost}]:${toString cfg.databasePort}"
+    else "${toString cfg.databaseHost}:${toString cfg.databasePort}";
+  effectiveDatabaseHost =
+    if useLocalProxy
+    then proxySocketDir
+    else cfg.databaseHost;
+  effectiveDatabaseSslMode =
+    if useLocalProxy
+    then "disable"
+    else cfg.databaseSslMode;
   generatedDatabaseEnvFile = "/run/infernix-workload/database.env";
   effectiveDatabaseUrlFile =
     if assembleDatabaseEnv
@@ -19,9 +39,10 @@
   python = cfg.pythonPackage;
   pythonBin = "${python}/bin/python${python.pythonVersion}";
   imageHandoff = config.services.infernix.imageRunner.enable;
-  databaseEnvUnits = lib.optional assembleDatabaseEnv "infernix-workload-database-env.service";
+  databaseEnvUnits =
+    lib.optional assembleDatabaseEnv "infernix-workload-database-env.service"
+    ++ lib.optional useLocalProxy "infernix-workload-db-proxy.socket";
   migrationUnits = lib.optional cfg.runMigrations "infernix-workload-migrate.service";
-
   provision = pkgs.writeShellApplication {
     name = "infernix-animation-provision";
     runtimeInputs = [
@@ -139,11 +160,11 @@
       password=$(cat ${lib.escapeShellArg (toString cfg.databasePasswordFile)} && printf '.')
       password=''${password%.}
       password=''${password%$'\n'}
-      dsn="host=$(pg_quote ${lib.escapeShellArg cfg.databaseHost})"
+      dsn="host=$(pg_quote ${lib.escapeShellArg effectiveDatabaseHost})"
       dsn+=" port=${toString cfg.databasePort}"
       dsn+=" user=$(pg_quote ${lib.escapeShellArg cfg.databaseUser})"
       dsn+=" dbname=$(pg_quote ${lib.escapeShellArg cfg.databaseName})"
-      dsn+=" sslmode=$(pg_quote ${lib.escapeShellArg cfg.databaseSslMode})"
+      dsn+=" sslmode=$(pg_quote ${lib.escapeShellArg effectiveDatabaseSslMode})"
       dsn+=" password=$(pg_quote "$password")"
       dsn=''${dsn//\\/\\\\}
       dsn=''${dsn//\"/\\\"}
@@ -461,6 +482,32 @@ in {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = lib.getExe databaseEnv;
+      };
+    };
+
+    systemd.sockets.infernix-workload-db-proxy = lib.mkIf useLocalProxy {
+      description = "Local Unix socket proxy for remote Infernix PostgreSQL ledger";
+      wantedBy = ["sockets.target"];
+      socketConfig = {
+        ListenStream = proxySocketPath;
+        SocketUser = "infernix-worker";
+        SocketGroup = "infernix-worker";
+        SocketMode = "0600";
+        DirectoryMode = "0750";
+      };
+    };
+
+    systemd.services.infernix-workload-db-proxy = lib.mkIf useLocalProxy {
+      description = "Forward local Unix socket connections to the remote Infernix PostgreSQL ledger";
+      after = ["network-online.target" "infernix-workload-db-proxy.socket"];
+      requires = ["infernix-workload-db-proxy.socket"];
+      serviceConfig = {
+        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=15m ${lib.escapeShellArg proxyUpstreamTarget}";
+        DynamicUser = true;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
       };
     };
 

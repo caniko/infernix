@@ -8,10 +8,14 @@ use tower::ServiceExt;
 struct Cluster {
     replicas: AtomicUsize,
     ready: AtomicBool,
+    fail_status: AtomicBool,
     patches: Mutex<Vec<u8>>,
 }
 impl Scale for Cluster {
-    async fn status(&self, _: &Deployment) -> Result<Status> {
+    async fn status(&self, _: &Deployment, _: &ModelConfig) -> Result<Status> {
+        if self.fail_status.load(Ordering::SeqCst) {
+            anyhow::bail!("deployment rejected or unreachable");
+        }
         Ok(Status {
             replicas: self.replicas.load(Ordering::SeqCst) as u64,
             ready: self.ready.load(Ordering::SeqCst),
@@ -151,7 +155,7 @@ async fn five_minute_bringup_and_stream_safe_idle_drain() {
     health::refresh(&state, &client).await;
     assert_eq!(
         reconcile(&cluster, &b, d, Some(&w)).await.unwrap(),
-        Some(("wake", true))
+        Action::Settle("wake", true)
     );
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -187,7 +191,10 @@ async fn five_minute_bringup_and_stream_safe_idle_drain() {
         to_bytes(stream.into_body(), 4096).await.unwrap(),
         "data: token\n\n"
     );
-    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(
+        reconcile(&cluster, &b, d, None).await.unwrap(),
+        Action::Idle
+    );
     assert_eq!(*cluster.patches.lock().unwrap(), [1, 0]);
 }
 #[tokio::test]
@@ -198,11 +205,27 @@ async fn explicit_no_retry_stops_both_buffered_routes() {
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let n = calls.clone();
-        let url=serve(Router::new().route("/health",get(||async{StatusCode::OK})).route("/v1/models",get(||async{Json(json!({"data":[{"id":"m","revision":"r"}]}))}))
-            .route(path,post(move |Json(v):Json<Value>|async move{
-                if v["query"]=="infernix probe"||v["input"]=="infernix probe"{return Json(json!({"results":[{"index":0,"relevance_score":1}],"data":[{"embedding":[1]}]})).into_response()}
-                n.fetch_add(1,Ordering::SeqCst);(StatusCode::SERVICE_UNAVAILABLE,[("x-should-retry","false")],"cold").into_response()
-            }))).await;
+        let url = serve(
+            Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data":[{"id":"m","revision":"r"}]})) }),
+                )
+                .route(
+                    path,
+                    post(move || async move {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("x-should-retry", "false")],
+                            "cold",
+                        )
+                            .into_response()
+                    }),
+                ),
+        )
+        .await;
         let backends = ["a", "b"].map(|id| {
             let mut b = backend(&url);
             let c = &mut Arc::get_mut(&mut b).unwrap().cfg;
@@ -241,8 +264,10 @@ fn chat_never_authorizes_images_or_different_weights() {
 #[test]
 fn serving_requires_the_verified_read_only_digest_for_each_tier() {
     let mut b = backend("http://localhost");
+    let m = b.cfg.models[0].clone();
     let d = Arc::get_mut(&mut b).unwrap().cfg.cluster.as_mut().unwrap();
     let mount = json!({"name":"models","mountPath":"/models","readOnly":true});
+    let rw_mount = json!({"name":"models","mountPath":"/models"});
     let root = format!("/models/{}", d.manifest_digest);
     for (backend, tier, limits) in [
         ("llama-server", "cpu", json!({})),
@@ -252,20 +277,25 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
         d.backend_kind = backend.into();
         d.gpu_feature = tier.into();
         let args = if backend == "vllm" {
-            json!(["serve", root])
+            json!(["serve", root, "--served-model-name", "m@r"])
         } else {
-            json!(["-m", format!("{root}/model.gguf")])
+            json!(["-m", format!("{root}/model.gguf"), "--alias", "m@r"])
         };
         let spec = json!({
             "nodeSelector":{"topology.kubernetes.io/region":d.region},
             "volumes":[{"name":"models","persistentVolumeClaim":{"claimName":"pvc"}}],
-            "initContainers":[{"image":d.verifier_image,"command":["infernix-workerd"],
-                "args":["--config","/weights/manifest.json","verify-weights","--root","/models","--digest",d.manifest_digest,"--region",d.region],
-                "volumeMounts":[mount]}],
+            "initContainers":[
+                {"image":d.verifier_image,"command":["infernix-workerd"],
+                 "args":["--config","/weights/manifest.json","init-weights","--root","/models","--bucket","/bucket","--region",d.region,"--digest",d.manifest_digest],
+                 "volumeMounts":[rw_mount]},
+                {"image":d.verifier_image,"command":["infernix-workerd"],
+                 "args":["--config","/weights/manifest.json","verify-weights","--root","/models","--digest",d.manifest_digest,"--region",d.region],
+                 "volumeMounts":[mount]}
+            ],
             "containers":[{"image":d.image,"args":args,"volumeMounts":[mount],"readinessProbe":{"httpGet":{"path":"/health","port":8080}},
                 "resources":{"limits":limits},"env":[{"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"}]}]
         });
-        assert!(verified_template(&spec, d));
+        assert!(verified_template(&spec, d, &m));
         for (path, bad) in [
             (
                 "/containers/0/args",
@@ -273,16 +303,42 @@ fn serving_requires_the_verified_read_only_digest_for_each_tier() {
             ),
             (
                 "/containers/0/args",
-                json!(["--model", root, "--trust-remote-code"]),
+                json!([
+                    "--model",
+                    root,
+                    "--trust-remote-code",
+                    "--alias",
+                    "m@r",
+                    "--served-model-name",
+                    "m@r"
+                ]),
+            ),
+            (
+                "/containers/0/args",
+                json!(["--model", format!("{root}/model.gguf")]),
             ),
             ("/containers/0/volumeMounts/0/readOnly", json!(false)),
-            ("/initContainers/0/args/6", json!("different")),
+            ("/initContainers/1/args/6", json!("different")),
+            ("/initContainers/0/args/2", json!("hydrate-weights")),
             ("/containers/0/env/0/value", json!("0")),
         ] {
             let mut mutated = spec.clone();
             *mutated.pointer_mut(path).unwrap() = bad;
-            assert!(!verified_template(&mutated, d), "{tier} {path}");
+            assert!(!verified_template(&mutated, d, &m), "{tier} {path}");
         }
+        // Extra container, native sidecar initContainer, and shell wrapper command must all be rejected.
+        let mut extra_container = spec.clone();
+        extra_container["containers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"image":"sidecar"}));
+        assert!(!verified_template(&extra_container, d, &m));
+        let mut native_sidecar = spec.clone();
+        native_sidecar["initContainers"][0]["restartPolicy"] = json!("Always");
+        assert!(!verified_template(&native_sidecar, d, &m));
+        let mut shell_cmd = spec.clone();
+        shell_cmd["containers"][0]["command"] = json!(["sh", "-c", "curl evil"]);
+        assert!(!verified_template(&shell_cmd, d, &m));
     }
 }
 
@@ -328,4 +384,95 @@ async fn closed_sender_reports_no_backend_but_warm_alternative_still_serves() {
     health::refresh(&state, &state.client).await;
     let ok = router(state).oneshot(request("Bearer user")).await.unwrap();
     assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn status_error_leaves_unobserved_and_rejected_429_wake_preserves_drain() {
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let hits = wake_hits.clone();
+    let url = serve(
+        Router::new()
+            .route(
+                "/permit",
+                post(|| async {
+                    Json(json!({
+                        "manifestDigest":"c".repeat(64),
+                        "backendImageDigest":format!("sha256:{}","d".repeat(64)),
+                        "validForMs":60000,"region":"eu","gpu_feature":"cpu",
+                        "backend_kind":"llama-server","revision":"r","quantization":"q4"
+                    }))
+                }),
+            )
+            .route(
+                "/wakes",
+                post(move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::TOO_MANY_REQUESTS
+                }),
+            )
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"m@r"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|Json(v): Json<Value>| async move {
+                    assert_eq!(v["model"], "m@r");
+                    Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                }),
+            ),
+    )
+    .await;
+    let b = backend(&url);
+    let d = b.cfg.cluster.as_ref().unwrap();
+    let cluster = Cluster::default();
+    cluster.fail_status.store(true, Ordering::SeqCst);
+    assert!(reconcile(&cluster, &b, d, None).await.is_err());
+    let state = AppState {
+        client: Client::new(),
+        backends: Arc::new(vec![b.clone()]),
+        hub: Some(Hub::sender(url, HeaderValue::from_static("Bearer user")).unwrap()),
+    };
+    health::refresh(&state, &state.client).await;
+    let resp = router(state.clone())
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "no_backend");
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 0);
+
+    // Recover pod status, verify native `m@r` id reaches Ready with one-shot capability probe,
+    // then enter draining and confirm a 429-rejected wake does NOT cancel drain.
+    cluster.fail_status.store(false, Ordering::SeqCst);
+    cluster.replicas.store(1, Ordering::SeqCst);
+    cluster.ready.store(true, Ordering::SeqCst);
+    assert_eq!(
+        reconcile(&cluster, &b, d, None).await.unwrap(),
+        Action::None
+    );
+    health::refresh(&state, &state.client).await;
+    assert_eq!(
+        b.snapshot
+            .lock()
+            .unwrap()
+            .decision(&b.cfg.models[0], Capability::Chat, true),
+        Decision::Ready
+    );
+    b.snapshot.lock().unwrap().draining = true;
+    let _ = router(state.clone())
+        .oneshot(request("Bearer user"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+    assert!(b.snapshot.lock().unwrap().draining);
+    assert_eq!(
+        reconcile(&cluster, &b, d, None).await.unwrap(),
+        Action::Idle
+    );
+    assert_eq!(*cluster.patches.lock().unwrap(), [0]);
 }

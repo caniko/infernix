@@ -195,8 +195,9 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     );
     let id = JobId::new(id).unwrap();
     let api = Capacity::default();
-    sync(&g, &api, p).await.unwrap();
-    sync(&g, &api, p).await.unwrap();
+    let mut backoff = PreClaimBackoff::default();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
     assert_eq!(api.0.lock().unwrap().len(), 1);
     let claim = || async {
         let name = api.0.lock().unwrap()[0]["metadata"]["name"]
@@ -230,7 +231,7 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
             json!({"conditions":[{"type":"Complete","status":"True"}]});
     };
     finished();
-    sync(&g, &api, p).await.unwrap();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
     assert_eq!(
         db.status(&id).await.unwrap().unwrap().state,
         JobState::Leased
@@ -241,7 +242,7 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
         db.status(&id).await.unwrap().unwrap().state,
         JobState::Pending
     );
-    sync(&g, &api, p).await.unwrap();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
     let lease = claim().await;
     assert_eq!(lease.attempt, 2);
     assert_ne!(old.worker_id, lease.worker_id);
@@ -256,7 +257,7 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     ],"contentFingerprint":"a".repeat(64),"cacheHit":false,"validation":{"state":"ok","findings":[]},"telemetry":{"peakVramBytes":1,"peakRssBytes":1,"gpuSeconds":1,"cpuSeconds":0,"maxTempC":null,"maxPowerW":null,"device":"amd","backend":"rocm"}});
     assert!(db.complete(&lease, &value).await.unwrap());
     finished();
-    sync(&g, &api, p).await.unwrap();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
     assert_eq!(api.0.lock().unwrap().len(), 1);
     let dest = g.storage.artifact_root.join(id.as_str());
     std::fs::create_dir_all(&dest).unwrap();
@@ -274,7 +275,7 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     std::fs::remove_file(dest.join("output")).unwrap();
     std::fs::write(dest.join(".output.part"), b"a").unwrap();
     deliver(&g, &id, &lease.worker_id).await.unwrap();
-    sync(&g, &api, p).await.unwrap();
+    sync(&g, &api, p, &mut backoff).await.unwrap();
     assert!(api.0.lock().unwrap().is_empty());
     let item = format!("{url}/{}/artifacts/output", id.as_str());
     assert_eq!(
@@ -300,5 +301,92 @@ async fn pg_owns_eviction_retry_and_retained_delivery() {
     let s = db.status(&id).await.unwrap().unwrap();
     assert_eq!(s.attempts, 2);
     assert!(s.delivered_at.is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn pre_claim_job_failures_back_off_exponentially_without_crash_looping() {
+    let cluster = TestCluster::start();
+    let db = fresh_database(&cluster).await.unwrap();
+    let profile = Profile {
+        name: "edit".into(),
+        workload: "vagrant".into(),
+        queue: "gpu".into(),
+        vendor: "gpu-amd".into(),
+        min_vram_mib: 8192,
+        region: "eu".into(),
+        image: format!("edit@sha256:{}", "a".repeat(64)),
+        manifest_digest: "b".repeat(64),
+        config_map: "edit".into(),
+        config_sha256: "d".repeat(64),
+        max_workers: 2,
+        max_attempts: 2,
+        weight_storage_gib: 10,
+        deadline_seconds: 900,
+    };
+    let storage = Storage {
+        staging_pvc: "stage".into(),
+        bucket_pvc: "bucket".into(),
+        inputs_pvc: "inputs".into(),
+        ledger_secret: "db".into(),
+        proxy_secret: "proxy".into(),
+        proxy_image: format!("proxy@sha256:{}", "c".repeat(64)),
+        proxy_upstream: "192.0.2.1:5432".parse().unwrap(),
+        proxy_sni: "ledger.example.org".into(),
+        staging_root: cluster.root().join("stage"),
+        artifact_root: cluster.root().join("outputs"),
+    };
+    let g = Arc::new(Gateway {
+        db: db.clone(),
+        profiles: vec![profile],
+        principals: vec![Principal {
+            owner: "alice".into(),
+            token_sha256: result::sha256_bytes(b"alice"),
+            profiles: ["edit".into()].into(),
+            inputs: BTreeSet::new(),
+        }],
+        storage,
+    });
+    let p = &g.profiles[0];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/jobs", listener.local_addr().unwrap());
+    let app = router(g.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth("alice")
+        .json(&json!({"profile":"edit","parameters":{"steps":1},"seed":42,"inputs":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let api = Capacity::default();
+    let mut backoff = PreClaimBackoff::default();
+    tokio::time::pause();
+    // Initial launch succeeds.
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    // Job fails before registering/claiming work -> 5 s backoff suppresses immediate relaunch.
+    api.0.lock().unwrap()[0]["status"] = json!({"conditions":[{"type":"Failed","status":"True"}]});
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(backoff.consecutive_failures, 1);
+    assert!(api.0.lock().unwrap().is_empty());
+    tokio::time::advance(StdDuration::from_secs(4)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert!(api.0.lock().unwrap().is_empty());
+    // After 5 s, one canary launches; a second pre-claim failure advances backoff to 10 s.
+    tokio::time::advance(StdDuration::from_secs(2)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    api.0.lock().unwrap()[0]["status"] = json!({"conditions":[{"type":"Failed","status":"True"}]});
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(backoff.consecutive_failures, 2);
+    assert!(api.0.lock().unwrap().is_empty());
+    tokio::time::advance(StdDuration::from_secs(9)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert!(api.0.lock().unwrap().is_empty());
+    tokio::time::advance(StdDuration::from_secs(2)).await;
+    sync(&g, &api, p, &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
     server.abort();
 }

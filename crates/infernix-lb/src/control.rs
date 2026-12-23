@@ -151,29 +151,56 @@ impl Hub {
                         .error_for_status()?
                         .json()
                         .await?;
-                    let tasks = backends.iter().filter_map(|b| {
-                        b.cfg.cluster.as_ref().map(|d| {
-                            let wake = pending.iter().find(|w| {
-                                w.provider_id == b.cfg.id
-                                    && w.model_id == b.cfg.models[0].id
-                                    && w.revision == b.cfg.models[0].revision
-                            });
-                            reconcile(&api, b, d, wake)
-                        })
+                    let targets: Vec<_> = backends
+                        .iter()
+                        .filter_map(|b| b.cfg.cluster.as_ref().map(|d| (b, d)))
+                        .collect();
+                    let tasks = targets.iter().map(|(b, d)| {
+                        let wake = pending.iter().find(|w| {
+                            w.provider_id == b.cfg.id
+                                && w.model_id == b.cfg.models[0].id
+                                && w.revision == b.cfg.models[0].revision
+                        });
+                        reconcile(&api, b, d, wake)
                     });
-                    for outcome in futures_util::future::join_all(tasks).await {
+                    for ((b, _), outcome) in targets
+                        .iter()
+                        .zip(futures_util::future::join_all(tasks).await)
+                    {
                         match outcome {
-                            Ok(Some((id, ready))) => {
-                                client
+                            Ok(Action::Settle(id, ready)) => {
+                                if let Err(error) = client
                                     .post(format!("{url}/wakes/{id}/settle"))
                                     .header(header::AUTHORIZATION, &controller)
                                     .json(&json!({"ready":ready}))
                                     .send()
-                                    .await?
-                                    .error_for_status()?;
+                                    .await
+                                    .and_then(|r| r.error_for_status())
+                                {
+                                    warn!(%error, provider = b.cfg.id, wake = id, "wake settlement failed");
+                                }
                             }
-                            Ok(None) => {}
-                            Err(error) => warn!(%error,"deployment reconciliation failed"),
+                            Ok(Action::Idle) => {
+                                let m = &b.cfg.models[0];
+                                if let Err(error) = client
+                                    .post(format!("{url}/wakes/idle"))
+                                    .header(header::AUTHORIZATION, &controller)
+                                    .json(&json!({
+                                        "providerId": b.cfg.id,
+                                        "modelId": m.id,
+                                        "revision": m.revision,
+                                    }))
+                                    .send()
+                                    .await
+                                    .and_then(|r| r.error_for_status())
+                                {
+                                    warn!(%error, provider = b.cfg.id, "wake idle transition failed");
+                                }
+                            }
+                            Ok(Action::None) => {}
+                            Err(error) => {
+                                warn!(%error, provider = b.cfg.id, "deployment reconciliation failed")
+                            }
                         }
                     }
                     Ok::<_, anyhow::Error>(())
@@ -205,7 +232,12 @@ impl Hub {
                     .json(&hint.key)
                     .send()
                     .await;
-                if !sent.is_ok_and(|r| r.status() == StatusCode::ACCEPTED) {
+                if sent.is_ok_and(|r| r.status() == StatusCode::ACCEPTED) {
+                    let mut s = hint.backend.snapshot.lock().unwrap();
+                    s.draining = false;
+                    s.last_used = Instant::now();
+                    s.failed = None;
+                } else {
                     let mut s = hint.backend.snapshot.lock().unwrap();
                     s.failed = Some(Instant::now());
                     s.hinted = None;
@@ -242,10 +274,7 @@ impl Hub {
         {
             return false;
         }
-        let now = Instant::now();
-        s.hinted = Some(now);
-        s.last_used = now;
-        s.draining = false;
+        s.hinted = Some(Instant::now());
         true
     }
     pub async fn permit(
@@ -313,11 +342,11 @@ struct Status {
     version: String,
 }
 trait Scale {
-    async fn status(&self, d: &Deployment) -> Result<Status>;
+    async fn status(&self, d: &Deployment, m: &ModelConfig) -> Result<Status>;
     async fn patch(&self, d: &Deployment, version: &str, replicas: u8) -> Result<()>;
 }
 impl Scale for Api {
-    async fn status(&self, d: &Deployment) -> Result<Status> {
+    async fn status(&self, d: &Deployment, m: &ModelConfig) -> Result<Status> {
         let doc: Value = self
             .request(Method::GET, "apps", &format!("deployments/{}", d.name))?
             .send()
@@ -327,7 +356,7 @@ impl Scale for Api {
             .await?;
         let replicas = doc["spec"]["replicas"].as_u64().context("missing scale")?;
         ensure!(
-            replicas <= 1 && verified_template(&doc["spec"]["template"]["spec"], d),
+            replicas <= 1 && verified_template(&doc["spec"]["template"]["spec"], d, m),
             "deployment is not single-replica or offline verified"
         );
         let version = doc["metadata"]["resourceVersion"]
@@ -360,7 +389,7 @@ impl Scale for Api {
         Ok(())
     }
 }
-fn pinned_args(args: &[Value], d: &Deployment) -> bool {
+fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
     let root = format!("/models/{}", d.manifest_digest);
     let local = |s: &str| {
         s == root
@@ -368,26 +397,40 @@ fn pinned_args(args: &[Value], d: &Deployment) -> bool {
                 .and_then(|tail| tail.strip_prefix('/'))
                 .is_some_and(|path| path.split('/').all(|c| !matches!(c, "" | "." | "..")))
     };
+    let expected_served = format!("{}@{}", m.name, m.revision);
     let mut model = false;
-    for (i, value) in args.iter().enumerate() {
-        let Some(arg) = value.as_str() else {
-            return false;
-        };
+    let mut served_count = 0usize;
+    for (i, &arg) in args.iter().enumerate() {
         let (key, inline) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
-        let next = inline.or_else(|| args.get(i + 1).and_then(Value::as_str));
+        let next = inline.or_else(|| args.get(i + 1).copied());
         match key {
             "--trust-remote-code"
             | "--hf-repo"
+            | "--hf-repo-v"
             | "-hf"
             | "--model-url"
             | "-mu"
             | "--mmproj-url"
             | "--hf-file"
             | "--hf-token"
-            | "--models-preset" => return false,
+            | "--models-preset"
+            | "--model-dir"
+            | "--revision" => return false,
             "--mmproj" | "--tokenizer" | "--lora" if !next.is_some_and(local) => return false,
+            "--alias" if d.backend_kind == "llama-server" => {
+                if next != Some(expected_served.as_str()) {
+                    return false;
+                }
+                served_count += 1;
+            }
+            "--served-model-name" if d.backend_kind == "vllm" => {
+                if next != Some(expected_served.as_str()) {
+                    return false;
+                }
+                served_count += 1;
+            }
             "--model" | "-m" | "serve" => {
                 if model || !next.is_some_and(local) || (key == "serve" && d.backend_kind != "vllm")
                 {
@@ -399,16 +442,89 @@ fn pinned_args(args: &[Value], d: &Deployment) -> bool {
             _ => {}
         }
     }
-    model
+    model && served_count == 1
+}
+fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
+    if init.get("restartPolicy").is_some()
+        || init.get("envFrom").is_some()
+        || init["image"] != d.verifier_image
+        || init["command"] != json!(["infernix-workerd"])
+    {
+        return false;
+    }
+    if let Some(env) = init.get("env") {
+        if !env.as_array().is_some_and(|vars| {
+            vars.iter().all(|v| {
+                !matches!(
+                    v["name"].as_str(),
+                    Some("HF_TOKEN" | "HUGGING_FACE_HUB_TOKEN")
+                )
+            })
+        }) {
+            return false;
+        }
+    }
+    let Some(args) = init["args"].as_array() else {
+        return false;
+    };
+    let strs: Option<Vec<&str>> = args.iter().map(Value::as_str).collect();
+    let Some(strs) = strs else {
+        return false;
+    };
+    let core_ok = strs.len() >= 11
+        && strs[0] == "--config"
+        && strs[1] == "/weights/manifest.json"
+        && strs[2] == "init-weights"
+        && strs[3] == "--root"
+        && strs[4] == "/models"
+        && matches!(strs[5], "--bucket" | "--bucket-url")
+        && !strs[6].is_empty()
+        && strs[7] == "--region"
+        && strs[8] == d.region
+        && strs[9] == "--digest"
+        && strs[10] == d.manifest_digest
+        && (strs.len() == 11
+            || (strs.len() == 13 && strs[11] == "--token-file" && !strs[12].is_empty()));
+    let models_mount_ok = init["volumeMounts"].as_array().is_some_and(|v| {
+        v.iter()
+            .filter(|m| {
+                m["name"] == "models"
+                    || m["mountPath"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("/models"))
+            })
+            .count()
+            == 1
+            && v.iter().any(|m| {
+                m["name"] == "models"
+                    && m["mountPath"] == "/models"
+                    && m.get("subPath").is_none()
+                    && m.get("subPathExpr").is_none()
+            })
+    });
+    core_ok && models_mount_ok
 }
 // Kubernetes runs the pinned verifier against this pod's own RWO volume before
 // starting the server. The controller must never mount that PVC on another node.
-fn verified_template(spec: &Value, d: &Deployment) -> bool {
-    let server = &spec["containers"][0];
-    let Some(init) = spec["initContainers"].as_array().and_then(|v| v.last()) else {
+fn verified_template(spec: &Value, d: &Deployment, m: &ModelConfig) -> bool {
+    let Some(containers) = spec["containers"].as_array() else {
         return false;
     };
-    let mounted = |c: &Value| {
+    if containers.len() != 1 {
+        return false;
+    }
+    let server = &containers[0];
+    let Some(inits) = spec["initContainers"].as_array() else {
+        return false;
+    };
+    if !(inits.len() == 1 || inits.len() == 2) {
+        return false;
+    }
+    if inits.len() == 2 && !init_weights_valid(&inits[0], d) {
+        return false;
+    }
+    let init = inits.last().unwrap();
+    let mounted_ro = |c: &Value| {
         c["volumeMounts"].as_array().is_some_and(|v| {
             v.iter()
                 .filter(|m| {
@@ -433,6 +549,52 @@ fn verified_template(spec: &Value, d: &Deployment) -> bool {
             .as_array()
             .is_some_and(|v| v.iter().any(|e| e["name"] == name && e["value"] == "1"))
     };
+    let mut effective_args: Vec<&str> = Vec::new();
+    if let Some(cmd) = server.get("command") {
+        let Some(cmd_arr) = cmd.as_array() else {
+            return false;
+        };
+        let Some(cmd_strs) = cmd_arr
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(&exe) = cmd_strs.first() else {
+            return false;
+        };
+        let expected_bin = match d.backend_kind.as_str() {
+            "llama-server" => "llama-server",
+            "vllm" => "vllm",
+            _ => return false,
+        };
+        if exe != expected_bin && !exe.ends_with(&format!("/{expected_bin}")) {
+            return false;
+        }
+        effective_args.extend_from_slice(&cmd_strs[1..]);
+    }
+    let Some(args_arr) = server["args"].as_array() else {
+        return false;
+    };
+    let Some(arg_strs) = args_arr
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    effective_args.extend(arg_strs);
+    let init_env_ok = init.get("env").is_none_or(|env| {
+        env.as_array().is_some_and(|vars| {
+            vars.iter().all(|v| {
+                !matches!(
+                    v["name"].as_str(),
+                    Some("HF_TOKEN" | "HUGGING_FACE_HUB_TOKEN")
+                )
+            })
+        })
+    });
     server["image"] == d.image
         && server.get("envFrom").is_none()
         && server["env"].as_array().is_some_and(|env| {
@@ -443,7 +605,12 @@ fn verified_template(spec: &Value, d: &Deployment) -> bool {
                         "HF_TOKEN"
                             | "HUGGING_FACE_HUB_TOKEN"
                             | "LLAMA_ARG_HF_REPO"
+                            | "LLAMA_ARG_HF_FILE"
+                            | "LLAMA_ARG_HF_TOKEN"
                             | "LLAMA_ARG_MODEL_URL"
+                            | "LLAMA_ARG_MMPROJ_URL"
+                            | "LLAMA_ARG_MODEL"
+                            | "LLAMA_ARG_MODELS_PRESET"
                     )
                 )
             })
@@ -457,11 +624,11 @@ fn verified_template(spec: &Value, d: &Deployment) -> bool {
                 .all(|device| server["resources"]["limits"].get(device).is_none()),
             _ => false,
         }
-        && server["args"]
-            .as_array()
-            .is_some_and(|args| pinned_args(args, d))
+        && pinned_args(&effective_args, d, m)
         && server["readinessProbe"].is_object()
         && init.get("restartPolicy").is_none()
+        && init.get("envFrom").is_none()
+        && init_env_ok
         && init["image"] == d.verifier_image
         && init["command"] == json!(["infernix-workerd"])
         && init["args"]
@@ -476,8 +643,8 @@ fn verified_template(spec: &Value, d: &Deployment) -> bool {
                 "--region",
                 d.region
             ])
-        && mounted(server)
-        && mounted(init)
+        && mounted_ro(server)
+        && mounted_ro(init)
         && offline("HF_HUB_OFFLINE")
         && offline("TRANSFORMERS_OFFLINE")
         && spec["volumes"].as_array().is_some_and(|v| {
@@ -486,22 +653,29 @@ fn verified_template(spec: &Value, d: &Deployment) -> bool {
             })
         })
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action<'a> {
+    None,
+    Settle(&'a str, bool),
+    Idle,
+}
 async fn reconcile<'a>(
     api: &impl Scale,
     b: &Backend,
     d: &Deployment,
     wake: Option<&'a Pending>,
-) -> Result<Option<(&'a str, bool)>> {
-    let status = match api.status(d).await {
+) -> Result<Action<'a>> {
+    let m = &b.cfg.models[0];
+    let status = match api.status(d, m).await {
         Ok(status) => status,
         Err(err) => {
             let mut s = b.snapshot.lock().unwrap();
-            s.pod_status(false);
+            s.pod_unobserved();
             if let Some(w) = wake.filter(|w| w.remaining_ms <= 0) {
                 s.hinted = None;
                 s.failed = Some(Instant::now());
                 s.draining = true;
-                return Ok(Some((&w.id, false)));
+                return Ok(Action::Settle(&w.id, false));
             }
             return Err(err);
         }
@@ -512,7 +686,6 @@ async fn reconcile<'a>(
         let mut s = b.snapshot.lock().unwrap();
         s.pod_status(status.ready);
         if let Some(w) = wake {
-            let m = &b.cfg.models[0];
             if w.remaining_ms <= 0
                 || w.manifest_digest != d.manifest_digest
                 || !m.accepts(w.capability, &Value::Null)
@@ -526,7 +699,7 @@ async fn reconcile<'a>(
                 s.draining = false;
                 if status.replicas == 0 {
                     scale = Some(1);
-                } else if status.ready && s.decision(m, w.capability) == Decision::Ready {
+                } else if status.ready && s.decision(m, w.capability, true) == Decision::Ready {
                     s.hinted = None;
                     settle = Some((w.id.as_str(), true));
                 }
@@ -537,20 +710,30 @@ async fn reconcile<'a>(
         {
             s.draining = true;
             // One full poll to observe a racing durable wake before scale-down.
-            return Ok(None);
+            return Ok(Action::None);
         }
-        if s.draining && b.in_flight.load(Ordering::SeqCst) == 0 {
-            if status.replicas == 1 {
-                scale = Some(0);
-            }
-            s.pod_status(false);
+        if s.draining && b.in_flight.load(Ordering::SeqCst) == 0 && status.replicas == 1 {
+            scale = Some(0);
         }
     }
+    let mut idled = false;
     if let Some(replicas) = scale {
         if replicas == 0 && !b.snapshot.lock().unwrap().draining {
-            return Ok(None);
+            return Ok(Action::None);
         }
         api.patch(d, &status.version, replicas).await?;
+        if replicas == 0 {
+            let mut s = b.snapshot.lock().unwrap();
+            s.draining = false;
+            s.pod_status(false);
+            idled = true;
+        }
     }
-    Ok(settle)
+    if let Some((id, ready)) = settle {
+        Ok(Action::Settle(id, ready))
+    } else if idled {
+        Ok(Action::Idle)
+    } else {
+        Ok(Action::None)
+    }
 }

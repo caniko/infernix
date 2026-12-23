@@ -202,7 +202,7 @@ async fn readiness(State(state): State<AppState>) -> StatusCode {
         backend.cfg.models.iter().any(|model| {
             model.capabilities.iter().any(|cap| {
                 matches!(
-                    snapshot.decision(model, *cap),
+                    snapshot.decision(model, *cap, backend.cfg.cluster.is_some()),
                     Decision::Ready | Decision::Cold
                 )
             })
@@ -223,11 +223,9 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     for backend in state.backends.iter() {
         let snapshot = backend.snapshot.lock().unwrap();
         for model in &backend.cfg.models {
-            if model
-                .capabilities
-                .iter()
-                .any(|&cap| snapshot.decision(model, cap) == Decision::Ready)
-            {
+            if model.capabilities.iter().any(|&cap| {
+                snapshot.decision(model, cap, backend.cfg.cluster.is_some()) == Decision::Ready
+            }) {
                 ids.insert(model.id.clone());
                 ids.insert(model.name.clone());
                 ids.extend(model.aliases.iter().cloned());
@@ -424,7 +422,7 @@ fn select_backend(
             continue;
         }
         let snapshot = backend.snapshot.lock().unwrap();
-        match snapshot.decision(model, capability) {
+        match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
             Decision::Denied => outcome.denied = true,
             Decision::Unavailable => {}
             Decision::Cold | Decision::Ready => {
@@ -443,7 +441,7 @@ fn select_backend(
     for (_, _, _, backend, model) in candidates {
         // Reservation and the transition to draining share one linearization point.
         let mut snapshot = backend.snapshot.lock().unwrap();
-        match snapshot.decision(model, capability) {
+        match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
             Decision::Ready => {}
             Decision::Cold => {
                 // Wake at most the preferred cold target. Never incur a
@@ -461,7 +459,7 @@ fn select_backend(
             snapshot.last_used = tokio::time::Instant::now();
             return Some(SelectedBackend {
                 backend: Arc::clone(backend),
-                model_name: model.name.clone(),
+                model_name: snapshot.served_model(model, capability),
                 guard,
             });
         }
@@ -713,9 +711,6 @@ mod tests {
     }
 
     async fn mock_rerank(State(state): State<MockBackend>, Json(body): Json<Value>) -> Response {
-        if body["query"] == "infernix probe" {
-            return Json(json!({"results":[{"index":0,"relevance_score":1.0}]})).into_response();
-        }
         state.requests.lock().await.push(body);
         if state.delay_millis != 0 {
             tokio::time::sleep(Duration::from_millis(state.delay_millis)).await;

@@ -70,12 +70,21 @@ async fn reaper(db: &WorkloadClient) -> Result<()> {
         db.reap_expired().await?;
     }
 }
+#[derive(Default)]
+struct PreClaimBackoff {
+    consecutive_failures: u32,
+    next_launch_at: Option<tokio::time::Instant>,
+}
+
 async fn schedule(g: &Gateway, api: &Api) -> Result<()> {
     let mut tick = interval(StdDuration::from_secs(3));
+    let mut backoffs: std::collections::BTreeMap<String, PreClaimBackoff> =
+        std::collections::BTreeMap::new();
     loop {
         tick.tick().await;
         for profile in &g.profiles {
-            if let Err(error) = sync(g, api, profile).await {
+            let backoff = backoffs.entry(profile.name.clone()).or_default();
+            if let Err(error) = sync(g, api, profile, backoff).await {
                 warn!(%error,profile=profile.name,"capacity reconciliation failed");
             }
         }
@@ -124,7 +133,12 @@ impl Jobs for Api {
         Ok(())
     }
 }
-async fn sync(g: &Gateway, api: &impl Jobs, profile: &Profile) -> Result<()> {
+async fn sync(
+    g: &Gateway,
+    api: &impl Jobs,
+    profile: &Profile,
+    backoff: &mut PreClaimBackoff,
+) -> Result<()> {
     let mut live = 0;
     let mut starting = 0;
     for job in api.list(&profile.name).await? {
@@ -133,13 +147,16 @@ async fn sync(g: &Gateway, api: &impl Jobs, profile: &Profile) -> Result<()> {
             .context("missing job name")?;
         ensure!(name.starts_with("infx-") && label(name), "foreign job");
         // A terminal pod is only a cleanup hint. Never UPDATE a job verdict here.
-        let terminal = job["status"]["conditions"]
-            .as_array()
-            .is_some_and(|conditions| {
-                conditions.iter().any(|c| {
-                    c["status"] == "True" && (c["type"] == "Complete" || c["type"] == "Failed")
-                })
-            });
+        let conditions = job["status"]["conditions"].as_array();
+        let complete_cond = conditions.is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c["status"] == "True" && c["type"] == "Complete")
+        });
+        let failed_cond = conditions.is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c["status"] == "True" && c["type"] == "Failed")
+        });
+        let terminal = complete_cond || failed_cond;
         let occupied =
             g.db.raw()
                 .query_opt(
@@ -149,8 +166,34 @@ async fn sync(g: &Gateway, api: &impl Jobs, profile: &Profile) -> Result<()> {
                 )
                 .await?
                 .is_some();
+        if occupied || complete_cond {
+            backoff.consecutive_failures = 0;
+            backoff.next_launch_at = None;
+        }
         if terminal {
             if !occupied && job["metadata"]["deletionTimestamp"].is_null() {
+                let registered =
+                    g.db.raw()
+                        .query_opt(
+                            "select 1 from infernix_workload_workers where id=$1 limit 1",
+                            &[&name],
+                        )
+                        .await?
+                        .is_some();
+                if failed_cond && !registered {
+                    backoff.consecutive_failures = backoff.consecutive_failures.saturating_add(1);
+                    let delay = StdDuration::from_secs(
+                        (5u64 << backoff.consecutive_failures.min(6).saturating_sub(1)).min(300),
+                    );
+                    backoff.next_launch_at = Some(tokio::time::Instant::now() + delay);
+                    warn!(
+                        profile = profile.name,
+                        job = name,
+                        consecutive_failures = backoff.consecutive_failures,
+                        backoff_secs = delay.as_secs(),
+                        "batch worker failed before claiming work; backing off next launch"
+                    );
+                }
                 api.remove(
                     name,
                     job["metadata"]["uid"].as_str().context("missing job UID")?,
@@ -176,9 +219,17 @@ async fn sync(g: &Gateway, api: &impl Jobs, profile: &Profile) -> Result<()> {
          and (not_before is null or not_before<=now())",
         &[&profile.workload, &profile.queue, &profile.requirements().into_iter().collect::<Vec<_>>()],
     ).await?.get(0);
-    let count = (due as usize)
+    let mut count = (due as usize)
         .saturating_sub(starting)
         .min(profile.max_workers.saturating_sub(live));
+    if backoff
+        .next_launch_at
+        .is_some_and(|at| tokio::time::Instant::now() < at)
+    {
+        count = 0;
+    } else if backoff.consecutive_failures > 0 {
+        count = count.min(1);
+    }
     for _ in 0..count {
         api.launch(profile.job(&g.storage)).await?;
     }

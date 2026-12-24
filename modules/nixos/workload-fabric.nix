@@ -432,10 +432,10 @@
   });
 
   workerRoles = map (worker: worker.role) (lib.attrValues pgCfg.workers);
-  grantRoles = lib.unique (workerRoles ++ pgCfg.extraGrantRoles);
+  grantRoles = lib.unique (workerRoles ++ pgCfg.extraGrantRoles ++ pgCfg.controllerRoles);
   validPgIdentifier = value: builtins.match "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" value != null;
   pgReconcileScript = pkgs.callPackage ../../packages/workload-postgres-reconcile.nix {
-    inherit (pgCfg) database schema ownerRole workers;
+    inherit (pgCfg) database schema ownerRole workers controllerRoles;
     inherit grantRoles;
     postgresql = config.services.postgresql.package;
   };
@@ -474,6 +474,16 @@ in {
         type = types.listOf types.str;
         default = [];
         description = "Existing PostgreSQL roles to grant ledger access to without managing their login or password.";
+      };
+
+      controllerRoles = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          PostgreSQL roles for batch controllers. Grants normal ledger access
+          plus DELETE on infernix_workload_workers only. Use separate roles
+          from those used by worker pods.
+        '';
       };
     };
 

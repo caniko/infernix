@@ -489,7 +489,7 @@ fn select_backend(
             decision @ (Decision::Cold | Decision::Ready) => {
                 outcome.allowed = true;
                 candidates.push((
-                    backend.cfg.priority,
+                    (backend.cfg.cluster.is_some(), backend.cfg.priority),
                     decision != Decision::Ready,
                     backend.in_flight.load(Ordering::SeqCst),
                     std::cmp::Reverse(backend.cfg.weight),
@@ -506,8 +506,8 @@ fn select_backend(
         match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
             Decision::Ready => {}
             Decision::Cold => {
-                // Wake at most the preferred cold target. Never incur a
-                // lower-priority startup cost when a preferred route is warm.
+                // Local capacity always precedes cluster startup. Within
+                // the cluster, wake at most the preferred cold target.
                 outcome.warming = outcome.warming
                     || state
                         .hub

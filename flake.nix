@@ -82,8 +82,12 @@
         toolchainProfile = "nightly";
       };
       inherit (toolchain) craneLib;
-      source = ./.;
-      src = craneLib.cleanCargoSource source;
+      src = pkgs.lib.cleanSourceWith {
+        src = pkgs.lib.cleanSource ./.;
+        filter = path: type:
+          craneLib.filterCargoSources path type
+          || pkgs.lib.hasSuffix "/crates/infernix-workload/src/workers.sql" path;
+      };
       commonArgs = {
         inherit src;
         rsHarborCargoTomlContents = builtins.readFile ./Cargo.toml;
@@ -409,7 +413,7 @@
                   }
                 ];
               };
-              animationWorkerSample =
+              animationWorkerSample = databaseSslMode:
                 (nixpkgs.lib.nixosSystem {
                   inherit system;
                   modules = [
@@ -425,22 +429,29 @@
                         device = "fixture-gpu";
                         modelRoot = "/var/lib/animation-models";
                         databaseHost = "db.example.test";
+                        inherit databaseSslMode;
                         databasePasswordFile = "/run/keys/animation-db";
                       };
                     }
                   ];
                 }).config;
               animationWorkerCheck = let
-                services = animationWorkerSample.systemd.services;
+                plain = animationWorkerSample "disable";
+                tls = animationWorkerSample "require";
+                services = plain.systemd.services;
                 migrate = "infernix-workload-migrate.service";
                 databaseEnv = "infernix-workload-database-env.service";
                 dependsOn = service: unit: builtins.elem unit service.requires && builtins.elem unit service.after;
               in
                 dependsOn services.infernix-workerd migrate
                 && dependsOn services.infernix-workload-migrate databaseEnv
-                && builtins.elem "d /var/lib/animation-models 0710 infernix-worker infernix-image-handoff -" animationWorkerSample.systemd.tmpfiles.rules
-                && builtins.elem "d /var/lib/animation-models/.venvs 0710 infernix-worker infernix-image-handoff -" animationWorkerSample.systemd.tmpfiles.rules
-                && builtins.elem "d /run/infernix-workload-db-proxy 0750 infernix-worker infernix-worker -" animationWorkerSample.systemd.tmpfiles.rules;
+                && builtins.elem "d /var/lib/animation-models 0710 infernix-worker infernix-image-handoff -" plain.systemd.tmpfiles.rules
+                && builtins.elem "d /var/lib/animation-models/.venvs 0710 infernix-worker infernix-image-handoff -" plain.systemd.tmpfiles.rules
+                && builtins.elem "d /run/infernix-workload-db-proxy 0750 infernix-worker infernix-worker -" plain.systemd.tmpfiles.rules
+                && dependsOn services.infernix-workerd "infernix-workload-db-proxy.socket"
+                && !(tls.systemd.sockets ? infernix-workload-db-proxy)
+                && !(tls.systemd.services ? infernix-workload-db-proxy)
+                && dependsOn tls.systemd.services.infernix-workload-migrate databaseEnv;
               workloadFabricSample = nixpkgs.lib.nixosSystem {
                 inherit system;
                 modules = [

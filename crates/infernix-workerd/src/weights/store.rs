@@ -220,7 +220,8 @@ impl Source {
         let response = self
             .request(Method::GET, key, &result::sha256_bytes(b""))?
             .send()
-            .await?;
+            .await?
+            .error_for_status()?;
         ensure!(response.status() == 200, "GET {key}: {}", response.status());
         Ok(response)
     }

@@ -1063,7 +1063,8 @@ pub mod sql {
     pub const RESOURCE_BUSY: &str = super::RESOURCE_BUSY;
 
     /// PostgreSQL schema for durable workload coordination.
-    pub const SCHEMA: &str = r#"
+    pub const SCHEMA: &str = concat!(
+        r#"
 CREATE TABLE IF NOT EXISTS infernix_workload_jobs (
     id TEXT PRIMARY KEY,
     workload TEXT NOT NULL,
@@ -1094,17 +1095,9 @@ CREATE TABLE IF NOT EXISTS infernix_workload_jobs (
 CREATE INDEX IF NOT EXISTS infernix_workload_jobs_claim_idx
     ON infernix_workload_jobs (queue, state, priority DESC, created_at, id);
 
-CREATE TABLE IF NOT EXISTS infernix_workload_workers (
-    id TEXT NOT NULL,
-    boot_id TEXT NOT NULL,
-    capabilities TEXT[] NOT NULL DEFAULT '{}',
-    concurrency INTEGER NOT NULL CHECK (concurrency > 0),
-    drained BOOLEAN NOT NULL DEFAULT FALSE,
-    claimed_jobs BIGINT NOT NULL DEFAULT 0 CHECK (claimed_jobs >= 0),
-    last_heartbeat TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (id, boot_id)
-);
-"#;
+"#,
+        include_str!("workers.sql")
+    );
 
     /// Additive, idempotent upgrades for ledgers created before the lease and
     /// delivery contracts existed. Run after [`SCHEMA`].

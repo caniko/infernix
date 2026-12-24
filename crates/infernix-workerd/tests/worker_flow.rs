@@ -567,6 +567,77 @@ exit 10
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn remote_ledger_requires_trusted_postgres_tls() {
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    };
+
+    let cluster = TestCluster::start();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dsn = format!(
+        "host=ledger.example.test hostaddr=127.0.0.1 port={port} user=postgres dbname=postgres sslmode=require"
+    );
+    let fixture = Fixture::new("tls", dsn);
+    let config = fixture.write_config(&fixture.write_adapter("adapter.sh", SUCCESS_ADAPTER));
+    let cert = rcgen::generate_simple_self_signed(vec!["ledger.example.test".into()]).unwrap();
+    let ca = cluster.root().join("ca.pem");
+    std::fs::write(&ca, cert.cert.pem()).unwrap();
+    let tls = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let socket = cluster.root().join("sock/.s.PGSQL.5432");
+    let server = tokio::spawn(async move {
+        // PostgreSQL SSLRequest, followed by either refusal or a TLS tunnel
+        // to the throwaway ledger's private socket.
+        for &reply in b"NSS" {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), 8);
+            assert_eq!(stream.read_u32().await.unwrap(), 80877103);
+            stream.write_u8(reply).await.unwrap();
+            if reply == b'N' {
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                continue;
+            }
+            let Ok(mut tls) = acceptor.accept(stream).await else {
+                continue;
+            };
+            let mut ledger = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut ledger).await;
+        }
+    });
+    let untrusted = rcgen::generate_simple_self_signed(vec!["other.example.test".into()]).unwrap();
+    let other = cluster.root().join("other.pem");
+    std::fs::write(&other, untrusted.cert.pem()).unwrap();
+    for (roots, success) in [(&ca, false), (&other, false), (&ca, true)] {
+        let output = timeout(
+            Duration::from_secs(10),
+            fixture
+                .command(&config)
+                .env("SSL_CERT_FILE", roots)
+                .arg("migrate")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn success_uploads_declared_artifacts_and_marks_delivered() {
     let cluster = TestCluster::start();
     let (database, client) = fresh_ledger(&cluster).await.unwrap();

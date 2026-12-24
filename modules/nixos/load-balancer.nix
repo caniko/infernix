@@ -82,7 +82,7 @@
       priority = mkOption {
         type = types.ints.unsigned;
         default = 100;
-        description = "Lower values are preferred before in-flight load tie-breaking.";
+        description = "Lower values win among local backends before in-flight load tie-breaking. Local capacity always precedes cluster backends.";
       };
 
       weight = mkOption {
@@ -232,7 +232,7 @@ in {
           cfg.cluster.backends
           != []
           && lib.all (backend: backend ? cluster && (backend.priority or 0) > 30) cfg.cluster.backends;
-        message = "Cluster backends must specify a deployment and rank after local backends.";
+        message = "Cluster backends must specify a deployment and a priority above 30.";
       };
 
     systemd.services.infernix-lb = {

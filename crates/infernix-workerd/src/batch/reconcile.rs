@@ -56,6 +56,16 @@ pub async fn run(path: &Path, args: weights::StoreArgs) -> Result<()> {
     );
     let api = Api::new(cfg.kubernetes)?;
     let db = WorkloadClient::connect(&std::env::var(default_database_url_env())?).await?;
+    ensure!(
+        db.raw()
+            .query_one(
+                "select has_table_privilege('infernix_workload_workers', 'DELETE')",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0),
+        "batch controller needs DELETE on infernix_workload_workers"
+    );
     // Session-scoped leader lock. Loss of this connection also stops all scheduling reads.
     let leader: bool = db
         .raw()
@@ -474,9 +484,34 @@ async fn deliver(g: &Gateway, id: &JobId, worker: &WorkerId) -> Result<()> {
                 fs::remove_file(&tmp).await?;
             }
             let mut out = File::create_new(&tmp).await?;
-            g.staging
+            if let Err(error) = g
+                .staging
                 .download(&key(a), &mut out, &a.sha256, Some(a.size))
-                .await?;
+                .await
+            {
+                // Upload precedes ledger completion. A missing winning key,
+                // unlike a transport error or 5xx, cannot be retried by the worker.
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    != Some(StatusCode::NOT_FOUND)
+                {
+                    return Err(error);
+                }
+                drop(out);
+                fs::remove_file(tmp).await?;
+                ensure!(
+                    g.db.mark_delivery_failed(id, worker, DELIVERY_STAGING_LOST)
+                        .await?,
+                    "delivery failure fenced"
+                );
+                warn!(
+                    job = id.as_str(),
+                    source = a.source,
+                    "winning staging object missing"
+                );
+                return Ok(());
+            }
             out.sync_all().await?;
             fs::rename(tmp, target).await?;
         }

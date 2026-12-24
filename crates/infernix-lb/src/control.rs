@@ -369,7 +369,9 @@ impl Hub {
             && d.image
                 .split_once('@')
                 .is_some_and(|(_, digest)| v["backendImageDigest"] == digest)
-            && v["validForMs"].as_u64().is_some_and(|ms| ms >= 5000)
+            && v["validForMs"]
+                .as_u64()
+                .is_some_and(|ms| Duration::from_millis(ms) >= TTL)
             && v["revision"] == m.revision
             && v["quantization"] == m.quantization
             && v["region"] == d.region
@@ -457,6 +459,11 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
                 .is_some_and(|path| path.split('/').all(|c| !matches!(c, "" | "." | "..")))
     };
     let expected_served = format!("{}@{}", m.name, m.revision);
+    let projector = |path: &str| {
+        let basename = path.rsplit('/').next().unwrap_or_default();
+        basename.starts_with("mmproj") && basename.ends_with(".gguf")
+    };
+    let mut has_projector = false;
     let mut model = false;
     let mut served_count = 0usize;
     for (i, &arg) in args.iter().enumerate() {
@@ -477,7 +484,13 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
             | "--models-preset"
             | "--model-dir"
             | "--revision" => return false,
-            "--mmproj" | "--tokenizer" | "--lora" if !next.is_some_and(local) => return false,
+            "--mmproj" | "-mm" => {
+                if has_projector || !next.is_some_and(|p| local(p) && projector(p)) {
+                    return false;
+                }
+                has_projector = true;
+            }
+            "--tokenizer" | "--lora" if !next.is_some_and(local) => return false,
             "--alias" if d.backend_kind == "llama-server" => {
                 if next != Some(expected_served.as_str()) {
                     return false;
@@ -491,7 +504,11 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
                 served_count += 1;
             }
             "--model" | "-m" | "serve" => {
-                if model || !next.is_some_and(local) || (key == "serve" && d.backend_kind != "vllm")
+                if model
+                    || !next.is_some_and(local)
+                    || (key == "serve" && d.backend_kind != "vllm")
+                    || (d.backend_kind == "llama-server"
+                        && !next.is_some_and(|p| p.ends_with(".gguf") && !projector(p)))
                 {
                     return false;
                 }
@@ -501,7 +518,11 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
             _ => {}
         }
     }
-    model && served_count == 1
+    model
+        && served_count == 1
+        && (d.backend_kind != "llama-server"
+            || !m.capabilities.contains(&Capability::Vision)
+            || has_projector)
 }
 
 fn init_weights_valid(init: &Value, d: &Deployment) -> bool {
@@ -672,6 +693,7 @@ fn verified_template(spec: &Value, d: &Deployment, m: &ModelConfig) -> bool {
                             | "LLAMA_ARG_HF_TOKEN"
                             | "LLAMA_ARG_MODEL_URL"
                             | "LLAMA_ARG_MMPROJ_URL"
+                            | "LLAMA_ARG_MMPROJ"
                             | "LLAMA_ARG_MODEL"
                             | "LLAMA_ARG_MODELS_PRESET"
                     )
@@ -712,7 +734,8 @@ fn verified_template(spec: &Value, d: &Deployment, m: &ModelConfig) -> bool {
         && offline("TRANSFORMERS_OFFLINE")
         && spec["volumes"].as_array().is_some_and(|v| {
             v.iter().any(|m| {
-                m["name"] == "models" && m["persistentVolumeClaim"]["claimName"].is_string()
+                m["name"] == "models"
+                    && m["persistentVolumeClaim"]["claimName"] == format!("{}-models", d.name)
             })
         })
 }
@@ -803,7 +826,6 @@ async fn reconcile<'a>(
             let mut s = b.snapshot.lock().unwrap();
             s.draining = false;
             s.scaling_down = false;
-            s.hinted = None;
             if let Some(wake_id) = s.active_wake_id.take() {
                 s.pending_idle_wake_id = Some(wake_id);
             }

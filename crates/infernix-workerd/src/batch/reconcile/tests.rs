@@ -54,6 +54,33 @@ impl Jobs for Capacity {
         Ok(())
     }
 }
+
+fn output_result(payload: &[u8]) -> Value {
+    let digest_hex = result::sha256_bytes(payload);
+    json!({
+        "artifacts": [{
+            "source": "output",
+            "path": "out",
+            "size": payload.len(),
+            "sha256": digest_hex,
+            "mime": "text/plain"
+        }],
+        "contentFingerprint": "a".repeat(64),
+        "cacheHit": false,
+        "validation": {"state": "ok", "findings": []},
+        "telemetry": {
+            "peakVramBytes": 1,
+            "peakRssBytes": 1,
+            "gpuSeconds": 1,
+            "cpuSeconds": 0,
+            "maxTempC": null,
+            "maxPowerW": null,
+            "device": "amd",
+            "backend": "rocm"
+        }
+    })
+}
+
 #[tokio::test]
 async fn reject_remote_and_mixed_no_tls_hosts() {
     for url in [
@@ -718,7 +745,6 @@ async fn pre_claim_registered_and_admission_denied_complete_workers_back_off_unt
 
     // 4. Verify delivery into non-existent nested artifact_root creates and fsyncs all ancestors.
     let payload = b"ok";
-    let digest_hex = result::sha256_bytes(payload);
     let out_key = format!(
         "/staging/{}/{}/output",
         job_id.as_str(),
@@ -729,28 +755,7 @@ async fn pre_claim_registered_and_admission_denied_complete_workers_back_off_unt
         .unwrap()
         .data
         .insert(out_key, payload.as_slice().into());
-    let res_doc = json!({
-        "artifacts": [{
-            "source": "output",
-            "path": "out",
-            "size": payload.len(),
-            "sha256": digest_hex,
-            "mime": "text/plain"
-        }],
-        "contentFingerprint": "a".repeat(64),
-        "cacheHit": false,
-        "validation": {"state": "ok", "findings": []},
-        "telemetry": {
-            "peakVramBytes": 1,
-            "peakRssBytes": 1,
-            "gpuSeconds": 1,
-            "cpuSeconds": 0,
-            "maxTempC": null,
-            "maxPowerW": null,
-            "device": "amd",
-            "backend": "rocm"
-        }
-    });
+    let res_doc = output_result(payload);
     assert!(db.complete(&claimed.lease, &res_doc).await.unwrap());
     deliver(&g, &job_id, &third_worker.id).await.unwrap();
     assert_eq!(
@@ -801,7 +806,7 @@ async fn abandoned_staging_objects_are_reclaimed_while_active_and_undelivered_at
         storage: st,
     };
     let worker = WorkerProfile {
-        id: WorkerId::new("worker-cleanup").unwrap(),
+        id: WorkerId::new("infx-cleanup").unwrap(),
         boot_id: Uuid::new_v4().to_string(),
         capabilities: reqs.clone(),
         concurrency: 4,
@@ -902,7 +907,7 @@ async fn abandoned_staging_objects_are_reclaimed_while_active_and_undelivered_at
         .unwrap();
     assert_eq!(succ_a2.lease.attempt, 2);
     assert!(
-        db.complete(&succ_a2.lease, &json!({"ok": true}))
+        db.complete(&succ_a2.lease, &output_result(b"blob"))
             .await
             .unwrap()
     );
@@ -937,6 +942,50 @@ async fn abandoned_staging_objects_are_reclaimed_while_active_and_undelivered_at
         assert!(data.contains_key(&k_leased_live));
         assert!(data.contains_key(&k_succ_live));
     }
+    // A temporary outage must retain the winner. Once the object is lost,
+    // only its own worker can record failure and release the terminal Job.
+    s3.objects.lock().unwrap().reject = Some((Method::GET, k_succ_live.clone()));
+    assert!(deliver(&g, &succeeded_id, &worker.id).await.is_err());
+    assert_eq!(
+        db.status(&succeeded_id).await.unwrap().unwrap().state,
+        JobState::Succeeded
+    );
+    {
+        let mut objects = s3.objects.lock().unwrap();
+        objects.reject = None;
+        objects.data.remove(&k_succ_live).unwrap();
+    }
+    let wrong = WorkerId::new("infx-other").unwrap();
+    assert!(deliver(&g, &succeeded_id, &wrong).await.is_err());
+    assert_eq!(
+        db.status(&succeeded_id).await.unwrap().unwrap().state,
+        JobState::Succeeded
+    );
+    deliver(&g, &succeeded_id, &worker.id).await.unwrap();
+    let lost = db.status(&succeeded_id).await.unwrap().unwrap();
+    assert_eq!(lost.state, JobState::Failed);
+    assert_eq!(lost.error.as_deref(), Some("staging_lost"));
+    assert!(lost.delivered_at.is_none());
+    assert!(
+        !g.storage
+            .artifact_root
+            .join(succeeded_id.as_str())
+            .join(".output.part")
+            .exists()
+    );
+    // Retire the other active lease before the same worker's Job can go.
+    let api = Capacity::default();
+    api.launch(json!({"metadata":{"name":worker.id.as_str()},
+        "status":{"conditions":[{"type":"Complete","status":"True"}]}}))
+        .await
+        .unwrap();
+    let mut backoff = PreClaimBackoff::default();
+    sync(&g, &api, &g.profiles[0], &mut backoff).await.unwrap();
+    assert_eq!(api.0.lock().unwrap().len(), 1);
+    db.cancel(&leased_id).await.unwrap();
+    assert!(db.confirm_cancelled(&leased_a2.lease).await.unwrap());
+    sync(&g, &api, &g.profiles[0], &mut backoff).await.unwrap();
+    assert!(api.0.lock().unwrap().is_empty());
 
     // 5. Worker-side `cleanup_attempt` removes uploaded objects and tolerates 404 on unuploaded ones.
     let worker_store = WorkerStore {

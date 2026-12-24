@@ -15,6 +15,7 @@
     lib.hasPrefix "/" host || host == "127.0.0.1" || host == "::1";
   useLocalProxy =
     assembleDatabaseEnv
+    && cfg.databaseSslMode == "disable"
     && cfg.databaseHost != null
     && !(isLocalDbHost cfg.databaseHost);
   proxySocketDir = "/run/infernix-workload-db-proxy";
@@ -27,10 +28,6 @@
     if useLocalProxy
     then proxySocketDir
     else cfg.databaseHost;
-  effectiveDatabaseSslMode =
-    if useLocalProxy
-    then "disable"
-    else cfg.databaseSslMode;
   generatedDatabaseEnvFile = "/run/infernix-workload/database.env";
   effectiveDatabaseUrlFile =
     if assembleDatabaseEnv
@@ -165,7 +162,7 @@
       dsn+=" port=${toString cfg.databasePort}"
       dsn+=" user=$(pg_quote ${lib.escapeShellArg cfg.databaseUser})"
       dsn+=" dbname=$(pg_quote ${lib.escapeShellArg cfg.databaseName})"
-      dsn+=" sslmode=$(pg_quote ${lib.escapeShellArg effectiveDatabaseSslMode})"
+      dsn+=" sslmode=$(pg_quote ${lib.escapeShellArg cfg.databaseSslMode})"
       dsn+=" password=$(pg_quote "$password")"
       dsn=''${dsn//\\/\\\\}
       dsn=''${dsn//\"/\\\"}
@@ -333,7 +330,11 @@ in {
     databaseSslMode = lib.mkOption {
       type = lib.types.str;
       default = "disable";
-      description = "PostgreSQL sslmode used when `databaseUrlFile` is unset.";
+      description = ''
+        PostgreSQL sslmode when `databaseUrlFile` is unset. Use `require` for a
+        direct TLS connection with a server certificate trusted by this host.
+        Only `disable` uses the plaintext Unix-to-TCP proxy for remote hosts.
+      '';
     };
 
     databasePasswordFile = lib.mkOption {

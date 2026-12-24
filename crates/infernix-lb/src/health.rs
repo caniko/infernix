@@ -31,6 +31,7 @@ struct Observation {
     health: ProviderHealth,
     access: Access,
     served_model: String,
+    verified_epoch: Option<u64>,
 }
 pub struct Snapshot {
     observations: BTreeMap<String, BTreeMap<Capability, Observation>>,
@@ -43,7 +44,6 @@ pub struct Snapshot {
     pub hinted: Option<Instant>,
     pub failed: Option<Instant>,
     ready_epoch: u64,
-    verified_epoch: BTreeMap<(String, Capability), u64>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -58,7 +58,6 @@ impl Default for Snapshot {
             hinted: None,
             failed: None,
             ready_epoch: 0,
-            verified_epoch: BTreeMap::new(),
         }
     }
 }
@@ -94,9 +93,8 @@ impl Snapshot {
         match obs.health {
             ProviderHealth::Healthy
                 if !is_cluster
-                    || self
-                        .pod
-                        .is_some_and(|(time, ready)| ready && time.elapsed() < TTL) =>
+                    || (obs.verified_epoch == Some(self.ready_epoch)
+                        && self.pod.is_some_and(|(_, ready)| ready)) =>
             {
                 Decision::Ready
             }
@@ -114,21 +112,21 @@ impl Snapshot {
             }
             self.pod = Some((Instant::now(), true));
         } else {
-            self.verified_epoch.clear();
             self.pod = Some((Instant::now(), false));
             for obs in self.observations.values_mut() {
                 for entry in obs.values_mut() {
                     entry.health = ProviderHealth::Offline;
+                    entry.verified_epoch = None;
                 }
             }
         }
     }
     pub fn pod_unobserved(&mut self) {
         self.pod = None;
-        self.verified_epoch.clear();
         for obs in self.observations.values_mut() {
             for entry in obs.values_mut() {
                 entry.health = ProviderHealth::Unobserved;
+                entry.verified_epoch = None;
             }
         }
     }
@@ -229,6 +227,9 @@ async fn observe(
     m: &ModelConfig,
     cap: Capability,
 ) {
+    // Hub grants cover at least TTL. Network and probe time consume that
+    // same window; a successful probe must never renew a permit.
+    let started = Instant::now();
     let access = match (&b.cfg.cluster, &state.hub) {
         (Some(d), Some(hub)) => hub.permit(b, d, m, cap).await,
         (Some(_), None) => Access::Unavailable,
@@ -252,15 +253,14 @@ async fn observe(
                 _ => Err(ProviderHealth::Unobserved),
             }
         };
-        let verified = s.ready_epoch != 0
-            && s.verified_epoch
-                .get(&(m.id.clone(), cap))
-                .is_some_and(|&e| e == s.ready_epoch);
+        let verified = s
+            .observations
+            .get(&m.id)
+            .and_then(|caps| caps.get(&cap))
+            .is_some_and(|obs| obs.verified_epoch == Some(s.ready_epoch));
         (eligible, s.ready_epoch, verified)
     };
     let mut served_model = m.name.clone();
-    let mut verified_now = false;
-    let mut clear_verified = false;
     let health = if access != Access::Granted || !m.accepts(cap, &Value::Null) {
         ProviderHealth::Unobserved
     } else if let Err(h) = eligible {
@@ -274,17 +274,17 @@ async fn observe(
         {
             Ok(Ok(Some(served))) => {
                 served_model = served.clone();
-                if b.cfg.cluster.is_none() || already_verified {
-                    ProviderHealth::Healthy
-                } else if matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(5),
-                        probe_capability(probe_client, b, &served, m, cap),
+                if b.cfg.cluster.is_none()
+                    || already_verified
+                    || matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            probe_capability(probe_client, b, &served, m, cap),
+                        )
+                        .await,
+                        Ok(Ok(true))
                     )
-                    .await,
-                    Ok(Ok(true))
-                ) {
-                    verified_now = true;
+                {
                     ProviderHealth::Healthy
                 } else {
                     debug!(provider = b.cfg.id, "backend capability probe failed");
@@ -292,23 +292,23 @@ async fn observe(
                 }
             }
             _ => {
-                clear_verified = true;
                 debug!(provider = b.cfg.id, "backend liveness probe failed");
                 ProviderHealth::Degraded
             }
         }
     };
-    let at = Instant::now();
+    let cluster = b.cfg.cluster.is_some();
     let mut s = b.snapshot.lock().unwrap();
-    if clear_verified {
-        s.verified_epoch.remove(&(m.id.clone(), cap));
-    } else if verified_now && s.ready_epoch == epoch && !s.draining && !s.scaling_down {
-        s.verified_epoch.insert((m.id.clone(), cap), epoch);
+    if cluster
+        && (s.ready_epoch != epoch || (eligible.is_ok() && !s.pod.is_some_and(|(_, ready)| ready)))
+    {
+        return;
     }
     s.observations.entry(m.id.clone()).or_default().insert(
         cap,
         Observation {
-            at,
+            at: if cluster { started } else { Instant::now() },
+            verified_epoch: (cluster && health == ProviderHealth::Healthy).then_some(epoch),
             health,
             access,
             served_model,

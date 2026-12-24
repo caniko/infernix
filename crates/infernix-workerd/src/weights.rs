@@ -167,6 +167,37 @@ impl Location {
     }
     async fn check_dir(&self, dir: &Path, m: &Manifest) -> Result<()> {
         self.check_marker(dir).await?;
+        // The server can open any path under the digest, including implicit
+        // shards and configuration files. Only descend into pinned prefixes.
+        let mut pending = vec![dir.to_owned()];
+        while let Some(parent) = pending.pop() {
+            let mut entries = fs::read_dir(parent).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(dir)?
+                    .to_str()
+                    .context("invalid weight path")?;
+                let kind = entry.file_type().await?;
+                if kind.is_dir() {
+                    let prefix = format!("{name}/");
+                    ensure!(
+                        m.required_files
+                            .range::<String, _>(&prefix..)
+                            .next()
+                            .is_some_and(|file| file.starts_with(&prefix)),
+                        "unlisted directory: {name}"
+                    );
+                    pending.push(path);
+                } else {
+                    ensure!(
+                        kind.is_file()
+                            && (name == "COMPLETE.json" || m.required_files.contains(name)),
+                        "unexpected model entry: {name}"
+                    );
+                }
+            }
+        }
         let mut buf = vec![0; 256 * 1024];
         for p in &m.files {
             copy_checked(dir, p, None, &mut buf).await?;
@@ -516,9 +547,26 @@ mod tests {
             .await
             .unwrap();
         pvc.verify(&config).await.unwrap();
+        let extra = pvc.root.join(&digest).join("other.gguf");
+        fs::write(&extra, "abc").await.unwrap();
+        assert!(pvc.verify(&config).await.is_err());
+        assert!(
+            pvc.install(&config, Source::Bucket(bucket.root.clone()))
+                .await
+                .is_err()
+        );
+        fs::remove_file(extra).await.unwrap();
         #[cfg(unix)]
         {
             let dir = pvc.root.join(&digest);
+            fs::symlink("a.gguf", dir.join("other.gguf")).await.unwrap();
+            assert!(pvc.verify(&config).await.is_err());
+            fs::remove_file(dir.join("other.gguf")).await.unwrap();
+            fs::remove_file(dir.join("b.gguf")).await.unwrap();
+            fs::symlink("a.gguf", dir.join("b.gguf")).await.unwrap();
+            assert!(pvc.verify(&config).await.is_err());
+            fs::remove_file(dir.join("b.gguf")).await.unwrap();
+            fs::write(dir.join("b.gguf"), "abc").await.unwrap();
             let marker = dir.join("COMPLETE.json");
             fs::remove_file(&marker).await.unwrap();
             fs::symlink(&config, &marker).await.unwrap();
@@ -654,6 +702,22 @@ mod tests {
         };
         loc.install(&config, Source::Mirror(mirror)).await.unwrap();
         loc.verify(&config).await.unwrap();
+        let installed = loc.root.join(&digest);
+        let sub = installed.join("tokenizer/sub");
+        let image = format!("worker@sha256:{}", "a".repeat(64));
+        loc.verify_worker(&config, &image, 0).await.unwrap();
+        fs::write(sub.join("unlisted.json"), "{}").await.unwrap();
+        assert!(loc.verify_worker(&config, &image, 0).await.is_err());
+        fs::remove_file(sub.join("unlisted.json")).await.unwrap();
+        fs::create_dir(installed.join("token")).await.unwrap();
+        assert!(loc.verify(&config).await.is_err());
+        fs::remove_dir(installed.join("token")).await.unwrap();
+        #[cfg(unix)]
+        {
+            fs::rename(&sub, root.join("elsewhere")).await.unwrap();
+            fs::symlink(root.join("elsewhere"), &sub).await.unwrap();
+            assert!(loc.verify(&config).await.is_err());
+        }
         fs::remove_dir_all(root).await.unwrap();
     }
 }

@@ -779,6 +779,7 @@ async fn reconcile<'a>(
     {
         let mut s = b.snapshot.lock().unwrap();
         s.pod_status(status.ready);
+        let was_starting = std::mem::take(&mut s.starting);
         if let Some(w) = wake {
             if w.remaining_ms <= 0
                 || w.manifest_digest != d.manifest_digest
@@ -799,6 +800,7 @@ async fn reconcile<'a>(
                     s.pending_idle_wake_id = None;
                     settle = Some((w.id.as_str(), true));
                 }
+                s.starting = settle.is_none();
             }
         } else if status.replicas == 0 {
             s.draining = false;
@@ -808,8 +810,9 @@ async fn reconcile<'a>(
             idle_wake = s.pending_idle_wake_id.clone();
         } else if status.replicas == 1
             && !s.draining
-            && s.last_used.elapsed() >= Duration::from_secs(900)
+            && (was_starting || s.last_used.elapsed() >= Duration::from_secs(900))
         {
+            // Hub omits expired and revoked starts. Drain those without waiting for idle.
             s.draining = true;
             // One full poll to observe a racing durable wake before scale-down.
             return Ok(Action::None);

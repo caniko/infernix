@@ -54,6 +54,36 @@ fn request(token: &str) -> Request<Body> {
         ))
         .unwrap()
 }
+#[tokio::test(start_paused = true)]
+async fn vanished_start_drains_without_waiting_for_the_idle_timeout() {
+    let b = backend("http://localhost");
+    let d = b.cfg.cluster.as_ref().unwrap();
+    let cluster = Cluster::default();
+    let mut wake = Pending {
+        id: "first".into(),
+        provider_id: b.cfg.id.clone(),
+        model_id: b.cfg.models[0].id.clone(),
+        revision: b.cfg.models[0].revision.clone(),
+        manifest_digest: d.manifest_digest.clone(),
+        capability: Capability::Chat,
+        remaining_ms: 1000,
+    };
+    reconcile(&cluster, &b, d, Some(&wake)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(*cluster.patches.lock().unwrap(), [1]);
+
+    // A replacement wake during the drain grace poll keeps the replica.
+    wake.id = "second".into();
+    reconcile(&cluster, &b, d, Some(&wake)).await.unwrap();
+    assert!(!b.snapshot.lock().unwrap().draining);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(*cluster.patches.lock().unwrap(), [1]);
+    reconcile(&cluster, &b, d, None).await.unwrap();
+    assert_eq!(*cluster.patches.lock().unwrap(), [1, 0]);
+}
+
 #[tokio::test]
 async fn five_minute_bringup_and_stream_safe_idle_drain() {
     let (tx, mut rx) = mpsc::channel(32);

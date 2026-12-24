@@ -36,6 +36,7 @@ struct Observation {
 pub struct Snapshot {
     observations: BTreeMap<String, BTreeMap<Capability, Observation>>,
     pub last_used: Instant,
+    pub starting: bool,
     pub draining: bool,
     pub scaling_down: bool,
     pub active_wake_id: Option<String>,
@@ -50,6 +51,7 @@ impl Default for Snapshot {
         Self {
             observations: BTreeMap::new(),
             last_used: Instant::now(),
+            starting: false,
             draining: false,
             scaling_down: false,
             active_wake_id: None,

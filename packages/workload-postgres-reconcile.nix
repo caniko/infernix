@@ -9,6 +9,7 @@
   ownerRole,
   workers,
   grantRoles,
+  controllerRoles,
 }:
 writeShellApplication {
   name = "infernix-workload-postgres-reconcile";
@@ -116,17 +117,30 @@ writeShellApplication {
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: worker: "ensure_worker ${lib.escapeShellArgs [worker.role name (toString worker.passwordFile)]}")
         workers)}
 
+    ${lib.optionalString (controllerRoles != []) ''
+      # Setup can precede the first migration. Create only the worker table
+      # as its usual owner, rather than granting DELETE on all future tables.
+      sql -d "$db" -v schema="$schema" -v owner="$owner" <<'SQL'
+      SET ROLE :"owner";
+      SET search_path TO :"schema";
+      ${builtins.readFile ../crates/infernix-workload/src/workers.sql}
+      SQL
+    ''}
+
     grant_role() {
-      local role="$1" exists
+      local role="$1" controller="$2" exists
       exists=$(role_exists "$role")
       if [[ -z "$exists" ]]; then
         printf '%s: role %s absent; its grants are deferred to the next setup run\n' "$db" "$role" >&2
         return
       fi
-      sql -d "$db" -v db="$db" -v schema="$schema" -v owner="$owner" -v role="$role" <<'SQL'
+      sql -d "$db" -v db="$db" -v schema="$schema" -v owner="$owner" -v role="$role" -v controller="$controller" <<'SQL'
     GRANT CONNECT ON DATABASE :"db" TO :"role";
     GRANT USAGE ON SCHEMA :"schema" TO :"role";
     GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA :"schema" TO :"role";
+    \if :controller
+    GRANT DELETE ON TABLE :"schema".infernix_workload_workers TO :"role";
+    \endif
     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA :"schema" TO :"role";
     ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA :"schema"
       GRANT SELECT, INSERT, UPDATE ON TABLES TO :"role";
@@ -135,6 +149,6 @@ writeShellApplication {
     SQL
     }
 
-    ${lib.concatMapStringsSep "\n" (role: "grant_role ${lib.escapeShellArg role}") grantRoles}
+    ${lib.concatMapStringsSep "\n" (role: "grant_role ${lib.escapeShellArg role} ${lib.boolToString (lib.elem role controllerRoles)}") grantRoles}
   '';
 }

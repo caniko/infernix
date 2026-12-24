@@ -1,10 +1,10 @@
-{ config
-, infernixSelf
-, lib
-, pkgs
-, ...
-}:
-let
+{
+  config,
+  infernixSelf,
+  lib,
+  pkgs,
+  ...
+}: let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.services.infernix.workloadFabric;
   pgCfg = cfg.postgres;
@@ -29,7 +29,7 @@ let
 
       profiles = mkOption {
         type = types.listOf types.str;
-        default = [ ];
+        default = [];
         description = ''
           Model profile ids this adapter serves. A job's `profile:<id>`
           requirement selects the adapter, and the worker advertises one
@@ -47,7 +47,7 @@ let
       };
 
       deliveryMode = mkOption {
-        type = types.enum [ "generations" "pack_output" ];
+        type = types.enum ["generations" "pack_output"];
         default = "generations";
         description = ''
           Artifact delivery route: generic `/v1/generations/{id}/artifacts`
@@ -89,7 +89,7 @@ let
 
       args = mkOption {
         type = types.listOf types.str;
-        default = [ ];
+        default = [];
         description = "Arguments passed to the adapter before the JSON envelope.";
       };
 
@@ -101,7 +101,7 @@ let
 
       environment = mkOption {
         type = types.attrsOf types.str;
-        default = { };
+        default = {};
         description = "Non-secret environment variables passed to the adapter.";
       };
     };
@@ -165,7 +165,7 @@ let
     };
   };
 
-  profileSubmodule = types.submodule ({ name, ... }: {
+  profileSubmodule = types.submodule ({name, ...}: {
     options = {
       workload = mkOption {
         type = types.str;
@@ -186,18 +186,18 @@ let
         };
 
         capability = mkOption {
-          type = types.enum [ "chat" "embeddings" "rerank" ];
+          type = types.enum ["chat" "vision" "embeddings" "rerank"];
           description = "Capability required from every selected route.";
         };
 
         locality = mkOption {
-          type = types.enum [ "local-only" "network-allowed" ];
+          type = types.enum ["local-only" "network-allowed"];
           default = "local-only";
           description = "Network locality permitted by this workload.";
         };
 
         dataResidency = mkOption {
-          type = types.enum [ "local-only" "eu" "ch" "us" "unrestricted" ];
+          type = types.enum ["local-only" "eu" "ch" "us" "unrestricted"];
           default = "local-only";
           description = "Data-residency requirement for this workload.";
         };
@@ -244,7 +244,7 @@ let
 
         queues = mkOption {
           type = types.listOf types.str;
-          default = [ ];
+          default = [];
           description = "Queues the logical adapter may execute.";
         };
       };
@@ -283,37 +283,43 @@ let
     };
   });
 
-  renderRoute = route: {
-    endpoint = route.endpoint;
-    base_url = route.baseUrl;
-    model = route.model;
-  } // lib.optionalAttrs (route.healthUrl != null) {
-    health_url = route.healthUrl;
-  };
+  renderRoute = route:
+    {
+      inherit (route) endpoint;
+      base_url = route.baseUrl;
+      inherit (route) model;
+    }
+    // lib.optionalAttrs (route.healthUrl != null) {
+      health_url = route.healthUrl;
+    };
 
   renderProfile = _name: profile: {
     schema_version = 1;
-    workload = profile.workload;
-    routing = {
-      primary = renderRoute profile.routing.primary;
-      capability = profile.routing.capability;
-      locality = profile.routing.locality;
-      data_residency = profile.routing.dataResidency;
-      health_aware = profile.routing.healthAware;
-      timeout_secs = profile.routing.timeoutSecs;
-      retry = {
-        max_attempts = profile.routing.retry.maxAttempts;
-        backoff_secs = profile.routing.retry.backoffSecs;
+    inherit (profile) workload;
+    routing =
+      {
+        primary = renderRoute profile.routing.primary;
+        capability = profile.routing.capability;
+        locality = profile.routing.locality;
+        data_residency = profile.routing.dataResidency;
+        health_aware = profile.routing.healthAware;
+        timeout_secs = profile.routing.timeoutSecs;
+        retry = {
+          max_attempts = profile.routing.retry.maxAttempts;
+          backoff_secs = profile.routing.retry.backoffSecs;
+        };
+        credential_required = profile.routing.credentialRequired;
+      }
+      // lib.optionalAttrs (profile.routing.fallback != null) {
+        fallback = renderRoute profile.routing.fallback;
       };
-      credential_required = profile.routing.credentialRequired;
-    } // lib.optionalAttrs (profile.routing.fallback != null) {
-      fallback = renderRoute profile.routing.fallback;
-    };
-    execution = {
-      queues = profile.execution.queues;
-    } // lib.optionalAttrs (profile.execution.adapter != null) {
-      adapter = profile.execution.adapter;
-    };
+    execution =
+      {
+        queues = profile.execution.queues;
+      }
+      // lib.optionalAttrs (profile.execution.adapter != null) {
+        adapter = profile.execution.adapter;
+      };
     lease = {
       enabled = profile.lease.enabled;
       concurrency = profile.lease.concurrency;
@@ -323,8 +329,7 @@ let
     };
   };
 
-  adapterTokenEnv = name:
-    "INFERNIX_ADAPTER_TOKEN_FILE_${lib.toUpper (lib.replaceStrings [ "-" "." ] [ "_" "_" ] name)}";
+  adapterTokenEnv = name: "INFERNIX_ADAPTER_TOKEN_FILE_${lib.toUpper (lib.replaceStrings ["-" "."] ["_" "_"] name)}";
 
   adapterTokenCredential = name: "infernix-adapter-token-${name}";
 
@@ -335,65 +340,79 @@ let
   generatedTokenEnvs = map adapterTokenEnv (builtins.attrNames adaptersWithToken);
   generatedTokenCredentials = map adapterTokenCredential (builtins.attrNames adaptersWithToken);
 
-  configFile = (pkgs.formats.toml { }).generate "infernix-workerd.toml" ({
+  configFile = (pkgs.formats.toml {}).generate "infernix-workerd.toml" {
     database_url_env = cfg.databaseUrlEnv;
     profiles = lib.mapAttrsToList renderProfile cfg.profiles;
-    worker = {
-      id = cfg.workerId;
-      capabilities = cfg.capabilities;
-      concurrency = cfg.concurrency;
-      lease_duration_secs = cfg.leaseDurationSecs;
-      heartbeat_interval_secs = cfg.heartbeatIntervalSecs;
-      poll_interval_secs = cfg.pollIntervalSecs;
-      staging_root = toString cfg.stagingRoot;
-    } // lib.optionalAttrs (cfg.bootId != null) {
-      boot_id = cfg.bootId;
-    } // lib.optionalAttrs (cfg.hubUrl != null) {
-      hub_url = cfg.hubUrl;
-    } // lib.optionalAttrs (cfg.gpuDevice != null) {
-      gpu_device = cfg.gpuDevice;
-    } // lib.optionalAttrs (cfg.admission != null) {
-      admission = {
-        command = cfg.admission.command;
-        recheck_secs = cfg.admission.recheckSecs;
-        timeout_secs = cfg.admission.timeoutSecs;
-        preempt = cfg.admission.preempt;
+    worker =
+      {
+        id = cfg.workerId;
+        inherit (cfg) capabilities;
+        inherit (cfg) concurrency;
+        lease_duration_secs = cfg.leaseDurationSecs;
+        heartbeat_interval_secs = cfg.heartbeatIntervalSecs;
+        poll_interval_secs = cfg.pollIntervalSecs;
+        staging_root = toString cfg.stagingRoot;
+      }
+      // lib.optionalAttrs (cfg.bootId != null) {
+        boot_id = cfg.bootId;
+      }
+      // lib.optionalAttrs (cfg.hubUrl != null) {
+        hub_url = cfg.hubUrl;
+      }
+      // lib.optionalAttrs (cfg.gpuDevice != null) {
+        gpu_device = cfg.gpuDevice;
+      }
+      // lib.optionalAttrs (cfg.admission != null) {
+        admission = {
+          command = cfg.admission.command;
+          recheck_secs = cfg.admission.recheckSecs;
+          timeout_secs = cfg.admission.timeoutSecs;
+          preempt = cfg.admission.preempt;
+        };
+      }
+      // lib.optionalAttrs (cfg.controlSocket != null) {
+        control_socket = cfg.controlSocket;
       };
-    } // lib.optionalAttrs (cfg.controlSocket != null) {
-      control_socket = cfg.controlSocket;
-    };
-    adapters = lib.mapAttrsToList
-      (name: adapter: {
-        workload = adapter.workload;
-        queues = adapter.queues;
-        profiles = adapter.profiles;
-        artifacts = adapter.artifacts;
-        command = adapter.command;
-        args = adapter.args;
-        environment = adapter.environment;
-      } // lib.optionalAttrs (adapter.workingDirectory != null) {
-        working_directory = toString adapter.workingDirectory;
-      } // lib.optionalAttrs (adapter.deliveryMode != "generations") {
-        delivery_mode = adapter.deliveryMode;
-      } // lib.optionalAttrs (adapter.deliveryPack != null) {
-        delivery_pack = adapter.deliveryPack;
-      } // lib.optionalAttrs (adapter.tokenFile != null) {
-        hub_token_file_env = adapterTokenEnv name;
-      } // lib.optionalAttrs (!adapter.preemptRequeue) {
-        preempt_requeue = false;
-      })
+    adapters =
+      lib.mapAttrsToList
+      (name: adapter:
+        {
+          inherit (adapter) workload;
+          inherit (adapter) queues;
+          inherit (adapter) profiles;
+          inherit (adapter) artifacts;
+          inherit (adapter) command;
+          inherit (adapter) args;
+          inherit (adapter) environment;
+        }
+        // lib.optionalAttrs (adapter.workingDirectory != null) {
+          working_directory = toString adapter.workingDirectory;
+        }
+        // lib.optionalAttrs (adapter.deliveryMode != "generations") {
+          delivery_mode = adapter.deliveryMode;
+        }
+        // lib.optionalAttrs (adapter.deliveryPack != null) {
+          delivery_pack = adapter.deliveryPack;
+        }
+        // lib.optionalAttrs (adapter.tokenFile != null) {
+          hub_token_file_env = adapterTokenEnv name;
+        }
+        // lib.optionalAttrs (!adapter.preemptRequeue) {
+          preempt_requeue = false;
+        })
       cfg.adapters;
-  });
+  };
 
   workerPackage = cfg.package;
   workerExec = "${workerPackage}/bin/infernix-workerd";
   databaseEnvironmentFile = lib.optional (cfg.databaseUrlFile != null) cfg.databaseUrlFile;
-  databaseEnvironment = lib.optional
+  databaseEnvironment =
+    lib.optional
     (
       cfg.databaseUrl != null
     ) "${cfg.databaseUrlEnv}=${cfg.databaseUrl}";
 
-  postgresWorkerSubmodule = types.submodule ({ name, ... }: {
+  postgresWorkerSubmodule = types.submodule ({name, ...}: {
     options = {
       role = mkOption {
         type = types.str;
@@ -413,15 +432,14 @@ let
   });
 
   workerRoles = map (worker: worker.role) (lib.attrValues pgCfg.workers);
-  grantRoles = lib.unique (workerRoles ++ pgCfg.extraGrantRoles);
+  grantRoles = lib.unique (workerRoles ++ pgCfg.extraGrantRoles ++ pgCfg.controllerRoles);
   validPgIdentifier = value: builtins.match "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" value != null;
   pgReconcileScript = pkgs.callPackage ../../packages/workload-postgres-reconcile.nix {
-    inherit (pgCfg) database schema ownerRole workers;
+    inherit (pgCfg) database schema ownerRole workers controllerRoles;
     inherit grantRoles;
     postgresql = config.services.postgresql.package;
   };
-in
-{
+in {
   options.services.infernix.workloadFabric = {
     enable = mkEnableOption "the Infernix durable workload fabric worker";
 
@@ -448,14 +466,24 @@ in
 
       workers = mkOption {
         type = types.attrsOf postgresWorkerSubmodule;
-        default = { };
+        default = {};
         description = "Managed PostgreSQL worker roles keyed by worker name.";
       };
 
       extraGrantRoles = mkOption {
         type = types.listOf types.str;
-        default = [ ];
+        default = [];
         description = "Existing PostgreSQL roles to grant ledger access to without managing their login or password.";
+      };
+
+      controllerRoles = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          PostgreSQL roles for batch controllers. Grants normal ledger access
+          plus DELETE on infernix_workload_workers only. Use separate roles
+          from those used by worker pods.
+        '';
       };
     };
 
@@ -506,7 +534,7 @@ in
 
     capabilities = mkOption {
       type = types.listOf types.str;
-      default = [ "cpu" ];
+      default = ["cpu"];
       description = "Capability labels matched against queued job requirements.";
     };
 
@@ -548,7 +576,7 @@ in
 
     modelDirectories = mkOption {
       type = types.listOf types.path;
-      default = [ ];
+      default = [];
       description = ''
         Model and checkpoint directories the worker may read and, for adapters
         that stage weights, write. These join `stagingRoot` and `cacheRoot` in
@@ -641,13 +669,13 @@ in
 
     adapters = mkOption {
       type = types.attrsOf adapterSubmodule;
-      default = { };
+      default = {};
       description = "Workload adapters available to this worker.";
     };
 
     profiles = mkOption {
       type = types.attrsOf profileSubmodule;
-      default = { };
+      default = {};
       description = ''
         Generic typed routing, execution, and lease profiles. Profile output
         contains only endpoint facts and logical adapter names; credentials,
@@ -709,7 +737,7 @@ in
 
     modelDirectories = mkOption {
       type = types.listOf types.path;
-      default = [ ];
+      default = [];
       description = "Read-only provisioned model directories accessible to the image runner.";
     };
 
@@ -733,7 +761,7 @@ in
 
     comfyCleanupCommand = mkOption {
       type = types.listOf types.str;
-      default = [ ];
+      default = [];
       description = "Optional ownership-scoped cleanup command for ComfyUI input/output files.";
     };
 
@@ -756,7 +784,7 @@ in
     };
 
     backend = mkOption {
-      type = types.nullOr (types.enum [ "rocm" "cuda" ]);
+      type = types.nullOr (types.enum ["rocm" "cuda"]);
       default = null;
       description = "GPU backend (`rocm` or `cuda`) for VRAM checks and Qwen execution.";
     };
@@ -793,13 +821,13 @@ in
 
     admissionCommand = mkOption {
       type = types.listOf types.str;
-      default = [ ];
+      default = [];
       description = "Optional host admission probe command.";
     };
 
     leaseHook = mkOption {
       type = types.listOf types.str;
-      default = [ ];
+      default = [];
       description = "Optional local acquire/recheck/release lease hook command.";
     };
 
@@ -858,340 +886,373 @@ in
   };
 
   config = lib.mkMerge [
-  (mkIf pgCfg.enable {
-    assertions = [
-      {
-        assertion = config.services.postgresql.enable;
-        message = "services.infernix.workloadFabric.postgres requires services.postgresql.enable.";
-      }
-      {
-        assertion = lib.all validPgIdentifier ([ pgCfg.database pgCfg.schema pgCfg.ownerRole ] ++ grantRoles);
-        message = "services.infernix.workloadFabric.postgres identifiers must match ^[A-Za-z_][A-Za-z0-9_-]{0,62}$.";
-      }
-      {
-        assertion = lib.length (lib.unique workerRoles) == lib.length workerRoles;
-        message = "services.infernix.workloadFabric.postgres worker roles must be unique.";
-      }
-      {
-        assertion = !(lib.elem pgCfg.ownerRole grantRoles);
-        message = "services.infernix.workloadFabric.postgres grant roles must not include ownerRole.";
-      }
-    ] ++ lib.mapAttrsToList
-      (name: worker: {
-        assertion = worker.passwordFile == null || (
-          let
-            path = toString worker.passwordFile;
-            relative = lib.removePrefix "/" path;
-          in
-          lib.path.subpath.isValid relative
-          && !(lib.hasPrefix ".${builtins.storeDir}/" "${lib.path.subpath.normalise relative}/")
-        );
-        message = "services.infernix.workloadFabric.postgres.workers.${name}.passwordFile must be a runtime path outside the Nix store without '..' components.";
-      })
-      pgCfg.workers;
-
-    services.postgresql = {
-      ensureDatabases = [ pgCfg.database ];
-      ensureUsers = [{ name = pgCfg.ownerRole; }];
-    };
-    systemd.services.postgresql-setup.script = lib.mkAfter (lib.getExe pgReconcileScript);
-  })
-
-  (mkIf (cfg.enable && pgCfg.enable) {
-    systemd.services.infernix-workload-migrate = {
-      after = [ "postgresql.service" "postgresql-setup.service" ];
-      requires = [ "postgresql.service" "postgresql-setup.service" ];
-      serviceConfig = mkIf (pgCfg.ownerRole == workerUser) {
-        User = lib.mkDefault workerUser;
-        Group = lib.mkDefault workerUser;
-      };
-    };
-  })
-
-  (mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.databaseUrlFile != null || cfg.databaseUrl != null;
-        message = "services.infernix.workloadFabric needs databaseUrlFile or a non-secret databaseUrl when enabled.";
-      }
-      {
-        assertion = cfg.heartbeatIntervalSecs < cfg.leaseDurationSecs;
-        message = "services.infernix.workloadFabric.heartbeatIntervalSecs must be less than leaseDurationSecs.";
-      }
-      {
-        assertion = cfg.admission == null || cfg.admission.command != [ ];
-        message = "services.infernix.workloadFabric.admission.command must not be empty.";
-      }
-      {
-        assertion =
-          cfg.admission == null
-          || cfg.heartbeatIntervalSecs + cfg.admission.timeoutSecs < cfg.leaseDurationSecs;
-        message = "services.infernix.workloadFabric.heartbeatIntervalSecs + admission.timeoutSecs must be less than leaseDurationSecs: the probe runs beside the heartbeat, so one probe must fit inside the lease.";
-      }
-      {
-        assertion = lib.length (lib.unique generatedTokenEnvs) == lib.length generatedTokenEnvs;
-        message = "services.infernix.workloadFabric.adapters: generated adapter token environment variable names collide (e.g. hyphen vs underscore).";
-      }
-      {
-        assertion = lib.length (lib.unique generatedTokenCredentials) == lib.length generatedTokenCredentials;
-        message = "services.infernix.workloadFabric.adapters: generated systemd credential names collide.";
-      }
-    ]
-    ++ lib.mapAttrsToList
-      (name: _: {
-        assertion = validAdapterName name;
-        message = "services.infernix.workloadFabric.adapters.${name}: adapter name must match ^[a-z0-9][a-z0-9_-]*$.";
-      })
-      cfg.adapters
-    ++ lib.mapAttrsToList
-      (name: adapter: {
-        assertion = adapter.queues != [ ];
-        message = "services.infernix.workloadFabric.adapters.${name}.queues must not be empty.";
-      })
-      cfg.adapters
-    ++ lib.mapAttrsToList
-      (name: adapter: {
-        assertion = adapter.profiles != [ ];
-        message = "services.infernix.workloadFabric.adapters.${name}.profiles must not be empty: a job's profile:<id> requirement selects the adapter.";
-      })
-      cfg.adapters
-    ++ lib.mapAttrsToList
-      (name: adapter: {
-        assertion = adapter.deliveryMode != "pack_output" || (adapter.artifacts && adapter.deliveryPack != null && adapter.tokenFile != null && cfg.hubUrl != null);
-        message = "services.infernix.workloadFabric.adapters.${name}: deliveryMode = pack_output requires artifacts = true, deliveryPack, a separate tokenFile, and services.infernix.workloadFabric.hubUrl.";
-      })
-      cfg.adapters
-    ++ lib.mapAttrsToList
-      (name: adapter: {
-        assertion = adapter.deliveryMode != "pack_output" || (cfg.hubTokenFile == null || toString adapter.tokenFile != toString cfg.hubTokenFile);
-        message = "services.infernix.workloadFabric.adapters.${name}: pack_output tokenFile must be distinct from services.infernix.workloadFabric.hubTokenFile.";
-      })
-      cfg.adapters
-    ++ lib.concatLists (lib.mapAttrsToList
-      (name: profile: [
-        {
-          assertion = !profile.routing.healthAware || profile.routing.primary.healthUrl != null;
-          message = "services.infernix.workloadFabric.profiles.${name} requires a primary healthUrl for health-aware routing.";
-        }
-        {
-          assertion = profile.routing.fallback == null || profile.routing.fallback.healthUrl != null || !profile.routing.healthAware;
-          message = "services.infernix.workloadFabric.profiles.${name} requires a fallback healthUrl for health-aware routing.";
-        }
-        {
-          assertion = profile.routing.fallback == null || profile.routing.retry.maxAttempts > 1;
-          message = "services.infernix.workloadFabric.profiles.${name}.routing.retry.maxAttempts must be greater than one when fallback is configured.";
-        }
-        {
-          assertion = profile.execution.adapter != null || profile.execution.queues == [ ];
-          message = "services.infernix.workloadFabric.profiles.${name}.execution.queues requires an adapter.";
-        }
-        {
-          assertion = !profile.lease.enabled || profile.execution.adapter != null;
-          message = "services.infernix.workloadFabric.profiles.${name}.lease.enabled requires an execution adapter.";
-        }
-        {
-          assertion = !profile.lease.enabled || profile.execution.queues != [ ];
-          message = "services.infernix.workloadFabric.profiles.${name}.lease.enabled requires an execution queue.";
-        }
-        {
-          assertion = !profile.lease.enabled || profile.lease.heartbeatSecs < profile.lease.durationSecs;
-          message = "services.infernix.workloadFabric.profiles.${name}.lease.heartbeatSecs must be less than durationSecs.";
-        }
-      ])
-      cfg.profiles);
-
-    users.groups.${workerUser} = { };
-    users.groups.${handoffGroup} = lib.mkIf imageRunnerCfg.enable { };
-
-    users.users.${workerUser} = {
-      isSystemUser = true;
-      group = workerUser;
-      # The render group owns the DRM nodes; video owns the encoder devices.
-      extraGroups = [ "render" "video" ] ++ lib.optional imageRunnerCfg.enable handoffGroup;
-      home = "/var/lib/infernix-workload";
-      description = "Infernix workload adapter user";
-    };
-
-    systemd.tmpfiles.rules = lib.unique (
-      [
-        (if imageRunnerCfg.enable
-          then "d ${toString cfg.stagingRoot} 2770 ${workerUser} ${handoffGroup} -"
-          else "d ${toString cfg.stagingRoot} 0750 ${workerUser} ${workerUser} -")
-        "d ${toString cfg.cacheRoot} 0750 ${workerUser} ${workerUser} -"
-      ]
-      ++ lib.optional gpuGateCfg.enable (gpuGate.tmpfilesRule gpuGateCfg.device)
-      ++ lib.optional (cfg.gpuDevice != null) (gpuGate.tmpfilesRule cfg.gpuDevice)
-    );
-
-    systemd.services.infernix-workload-migrate = {
-      description = "Prepare the Infernix durable workload schema";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${workerExec} --config ${configFile} migrate";
-        EnvironmentFile = databaseEnvironmentFile;
-        Environment = databaseEnvironment;
-        RemainAfterExit = true;
-        NoNewPrivileges = true;
-        ProtectHome = true;
-        ProtectSystem = "strict";
-        PrivateTmp = true;
-      };
-    };
-
-    systemd.services.infernix-workerd = {
-      description = "Infernix durable workload worker";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" "infernix-workload-migrate.service" ]
-        ++ lib.optional imageRunnerCfg.enable "infernix-image-runner.service";
-      wants = [ "network-online.target" ]
-        ++ lib.optional imageRunnerCfg.enable "infernix-image-runner.service";
-      requires = [ "infernix-workload-migrate.service" ];
-      serviceConfig = {
-        ExecStart = "${workerExec} --config ${configFile} worker";
-        User = workerUser;
-        Group = workerUser;
-        EnvironmentFile = databaseEnvironmentFile;
-        Environment = databaseEnvironment
-          ++ lib.optional (cfg.hubTokenFile != null)
-            "INFERNIX_HUB_TOKEN_FILE=/run/credentials/infernix-workerd.service/infernix-hub-token"
-          ++ lib.mapAttrsToList
-            (name: _: "${adapterTokenEnv name}=/run/credentials/infernix-workerd.service/${adapterTokenCredential name}")
-            adaptersWithToken
-          ++ lib.optional imageRunnerCfg.enable "INFERNIX_IMAGE_RUNNER_SOCKET=${imageRunnerCfg.socketPath}"
-          ++ lib.optional (cfg.gpuDevice != null) "INFERNIX_GPU_DEVICE=${cfg.gpuDevice}"
-          ++ [ "INFERNIX_ADAPTER_CACHE_DIR=${toString cfg.cacheRoot}" ];
-        LoadCredential =
-          lib.optional (cfg.hubTokenFile != null) "infernix-hub-token:${cfg.hubTokenFile}"
-          ++ lib.mapAttrsToList
-            (name: adapter: "${adapterTokenCredential name}:${adapter.tokenFile}")
-            adaptersWithToken;
-        StateDirectory = "infernix-workload";
-        # Containment: adapter processes are killed at the unit's ceiling, not
-        # the host's.
-        MemoryMax = cfg.memoryMax;
-        MemorySwapMax = cfg.memorySwapMax;
-        CPUQuota = cfg.cpuQuota;
-        TasksMax = cfg.tasksMax;
-        ReadWritePaths = [cfg.stagingRoot cfg.cacheRoot]
-          ++ map toString cfg.modelDirectories
-          ++ lib.optional (cfg.controlSocket != null && builtins.dirOf cfg.controlSocket != "/run/infernix-workerd") (builtins.dirOf cfg.controlSocket);
-        Restart = "on-failure";
-        RestartSec = 5;
-        KillMode = "mixed";
-        # Coupled to workerd's default cancel_grace_secs (30), plus 30s for lease release.
-        TimeoutStopSec = 60;
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        PrivateTmp = true;
-      } // lib.optionalAttrs (cfg.memoryHigh != null) {
-        MemoryHigh = cfg.memoryHigh;
-      } // lib.optionalAttrs (cfg.controlSocket != null) {
-        RuntimeDirectory = "infernix-workerd";
-        RuntimeDirectoryMode = "0750";
-      };
-    };
-  })
-
-  (mkIf imageRunnerCfg.enable (
-    let
-      runnerArgs = [
-        "--serve-socket" imageRunnerCfg.socketPath
-        "--registry" (toString imageRunnerCfg.registryDir)
-        "--runner-lock" imageRunnerCfg.lockPath
-        "--mem-admit-gib" (toString imageRunnerCfg.memAdmitGib)
-        "--mem-trip-gib" (toString imageRunnerCfg.memTripGib)
-        "--psi-admit-avg10" (toString imageRunnerCfg.psiAdmitAvg10)
-        "--psi-trip-avg10" (toString imageRunnerCfg.psiTripAvg10)
-      ]
-      ++ lib.optionals (imageRunnerCfg.comfyUrl != null) [ "--comfy-url" imageRunnerCfg.comfyUrl ]
-      ++ lib.optionals (imageRunnerCfg.comfyUnit != null) [ "--comfy-unit" imageRunnerCfg.comfyUnit ]
-      ++ lib.optionals (imageRunnerCfg.comfyCleanupSocket != null) [ "--comfy-cleanup-socket" imageRunnerCfg.comfyCleanupSocket ]
-      ++ lib.concatMap (a: [ "--comfy-cleanup-cmd" a ]) imageRunnerCfg.comfyCleanupCommand
-      ++ lib.optional (imageRunnerCfg.comfyUrl != null && imageRunnerCfg.comfyRequireCleanup) "--comfy-require-cleanup"
-      ++ lib.optionals (imageRunnerCfg.llamaSwapUrl != null) [ "--llama-swap-url" imageRunnerCfg.llamaSwapUrl ]
-      ++ lib.optionals (imageRunnerCfg.gpuLockPath != null) [ "--gpu-lock" (toString imageRunnerCfg.gpuLockPath) ]
-      ++ lib.optionals (imageRunnerCfg.backend != null) [ "--backend" imageRunnerCfg.backend ]
-      ++ lib.optionals (imageRunnerCfg.vramFloorMib != null) [ "--vram-floor-mib" (toString imageRunnerCfg.vramFloorMib) ]
-      ++ lib.concatMap (a: [ "--admission-cmd" a ]) imageRunnerCfg.admissionCommand
-      ++ lib.concatMap (a: [ "--lease-hook" a ]) imageRunnerCfg.leaseHook
-      ++ lib.optional imageRunnerCfg.leaseRequired "--lease-required"
-      ++ lib.optionals (imageRunnerCfg.qwen != null) ([
-        "--qwen-python" (toString imageRunnerCfg.qwen.python)
-        "--qwen-adapter" (toString imageRunnerCfg.qwen.adapterScript)
-        "--qwen-denoiser" (toString imageRunnerCfg.qwen.denoiserDir)
-        "--qwen-snapshot" (toString imageRunnerCfg.qwen.snapshotDir)
-        "--qwen-lightning" (toString imageRunnerCfg.qwen.lightningDir)
-      ] ++ lib.optionals (imageRunnerCfg.backend != null) [ "--qwen-backend" imageRunnerCfg.backend ]);
-      socketDir = builtins.dirOf imageRunnerCfg.socketPath;
-    in {
-      assertions = [
-        {
-          assertion = imageRunnerCfg.comfyUrl == null || imageRunnerCfg.comfyUnit != null;
-          message = "services.infernix.imageRunner: comfyUrl requires comfyUnit so cgroup limits, InvocationID, and --disable-metadata can be verified.";
-        }
-        {
+    (mkIf pgCfg.enable {
+      assertions =
+        [
+          {
+            assertion = config.services.postgresql.enable;
+            message = "services.infernix.workloadFabric.postgres requires services.postgresql.enable.";
+          }
+          {
+            assertion = lib.all validPgIdentifier ([pgCfg.database pgCfg.schema pgCfg.ownerRole] ++ grantRoles);
+            message = "services.infernix.workloadFabric.postgres identifiers must match ^[A-Za-z_][A-Za-z0-9_-]{0,62}$.";
+          }
+          {
+            assertion = lib.length (lib.unique workerRoles) == lib.length workerRoles;
+            message = "services.infernix.workloadFabric.postgres worker roles must be unique.";
+          }
+          {
+            assertion = !(lib.elem pgCfg.ownerRole grantRoles);
+            message = "services.infernix.workloadFabric.postgres grant roles must not include ownerRole.";
+          }
+        ]
+        ++ lib.mapAttrsToList
+        (name: worker: {
           assertion =
-            imageRunnerCfg.comfyUrl == null
-            || !imageRunnerCfg.comfyRequireCleanup
-            || imageRunnerCfg.comfyCleanupSocket != null
-            || imageRunnerCfg.comfyCleanupCommand != [ ];
-          message = "services.infernix.imageRunner: comfyUrl with comfyRequireCleanup requires comfyCleanupSocket or comfyCleanupCommand.";
-        }
-      ];
+            worker.passwordFile
+            == null
+            || (
+              let
+                path = toString worker.passwordFile;
+                relative = lib.removePrefix "/" path;
+              in
+                lib.path.subpath.isValid relative
+                && !(lib.hasPrefix ".${builtins.storeDir}/" "${lib.path.subpath.normalise relative}/")
+            );
+          message = "services.infernix.workloadFabric.postgres.workers.${name}.passwordFile must be a runtime path outside the Nix store without '..' components.";
+        })
+        pgCfg.workers;
 
-      users.groups.${imageRunnerUser} = { };
-      users.groups.${handoffGroup} = { };
+      services.postgresql = {
+        ensureDatabases = [pgCfg.database];
+        ensureUsers = [{name = pgCfg.ownerRole;}];
+      };
+      systemd.services.postgresql-setup.script = lib.mkAfter (lib.getExe pgReconcileScript);
+    })
 
-      users.users.${imageRunnerUser} = {
+    (mkIf (cfg.enable && pgCfg.enable) {
+      systemd.services.infernix-workload-migrate = {
+        after = ["postgresql.service" "postgresql-setup.service"];
+        requires = ["postgresql.service" "postgresql-setup.service"];
+        serviceConfig = mkIf (pgCfg.ownerRole == workerUser) {
+          User = lib.mkDefault workerUser;
+          Group = lib.mkDefault workerUser;
+        };
+      };
+    })
+
+    (mkIf cfg.enable {
+      assertions =
+        [
+          {
+            assertion = cfg.databaseUrlFile != null || cfg.databaseUrl != null;
+            message = "services.infernix.workloadFabric needs databaseUrlFile or a non-secret databaseUrl when enabled.";
+          }
+          {
+            assertion = cfg.heartbeatIntervalSecs < cfg.leaseDurationSecs;
+            message = "services.infernix.workloadFabric.heartbeatIntervalSecs must be less than leaseDurationSecs.";
+          }
+          {
+            assertion = cfg.admission == null || cfg.admission.command != [];
+            message = "services.infernix.workloadFabric.admission.command must not be empty.";
+          }
+          {
+            assertion =
+              cfg.admission
+              == null
+              || cfg.heartbeatIntervalSecs + cfg.admission.timeoutSecs < cfg.leaseDurationSecs;
+            message = "services.infernix.workloadFabric.heartbeatIntervalSecs + admission.timeoutSecs must be less than leaseDurationSecs: the probe runs beside the heartbeat, so one probe must fit inside the lease.";
+          }
+          {
+            assertion = lib.length (lib.unique generatedTokenEnvs) == lib.length generatedTokenEnvs;
+            message = "services.infernix.workloadFabric.adapters: generated adapter token environment variable names collide (e.g. hyphen vs underscore).";
+          }
+          {
+            assertion = lib.length (lib.unique generatedTokenCredentials) == lib.length generatedTokenCredentials;
+            message = "services.infernix.workloadFabric.adapters: generated systemd credential names collide.";
+          }
+        ]
+        ++ lib.mapAttrsToList
+        (name: _: {
+          assertion = validAdapterName name;
+          message = "services.infernix.workloadFabric.adapters.${name}: adapter name must match ^[a-z0-9][a-z0-9_-]*$.";
+        })
+        cfg.adapters
+        ++ lib.mapAttrsToList
+        (name: adapter: {
+          assertion = adapter.queues != [];
+          message = "services.infernix.workloadFabric.adapters.${name}.queues must not be empty.";
+        })
+        cfg.adapters
+        ++ lib.mapAttrsToList
+        (name: adapter: {
+          assertion = adapter.profiles != [];
+          message = "services.infernix.workloadFabric.adapters.${name}.profiles must not be empty: a job's profile:<id> requirement selects the adapter.";
+        })
+        cfg.adapters
+        ++ lib.mapAttrsToList
+        (name: adapter: {
+          assertion = adapter.deliveryMode != "pack_output" || (adapter.artifacts && adapter.deliveryPack != null && adapter.tokenFile != null && cfg.hubUrl != null);
+          message = "services.infernix.workloadFabric.adapters.${name}: deliveryMode = pack_output requires artifacts = true, deliveryPack, a separate tokenFile, and services.infernix.workloadFabric.hubUrl.";
+        })
+        cfg.adapters
+        ++ lib.mapAttrsToList
+        (name: adapter: {
+          assertion = adapter.deliveryMode != "pack_output" || (cfg.hubTokenFile == null || toString adapter.tokenFile != toString cfg.hubTokenFile);
+          message = "services.infernix.workloadFabric.adapters.${name}: pack_output tokenFile must be distinct from services.infernix.workloadFabric.hubTokenFile.";
+        })
+        cfg.adapters
+        ++ lib.concatLists (lib.mapAttrsToList
+          (name: profile: [
+            {
+              assertion = !profile.routing.healthAware || profile.routing.primary.healthUrl != null;
+              message = "services.infernix.workloadFabric.profiles.${name} requires a primary healthUrl for health-aware routing.";
+            }
+            {
+              assertion = profile.routing.fallback == null || profile.routing.fallback.healthUrl != null || !profile.routing.healthAware;
+              message = "services.infernix.workloadFabric.profiles.${name} requires a fallback healthUrl for health-aware routing.";
+            }
+            {
+              assertion = profile.routing.fallback == null || profile.routing.retry.maxAttempts > 1;
+              message = "services.infernix.workloadFabric.profiles.${name}.routing.retry.maxAttempts must be greater than one when fallback is configured.";
+            }
+            {
+              assertion = profile.execution.adapter != null || profile.execution.queues == [];
+              message = "services.infernix.workloadFabric.profiles.${name}.execution.queues requires an adapter.";
+            }
+            {
+              assertion = !profile.lease.enabled || profile.execution.adapter != null;
+              message = "services.infernix.workloadFabric.profiles.${name}.lease.enabled requires an execution adapter.";
+            }
+            {
+              assertion = !profile.lease.enabled || profile.execution.queues != [];
+              message = "services.infernix.workloadFabric.profiles.${name}.lease.enabled requires an execution queue.";
+            }
+            {
+              assertion = !profile.lease.enabled || profile.lease.heartbeatSecs < profile.lease.durationSecs;
+              message = "services.infernix.workloadFabric.profiles.${name}.lease.heartbeatSecs must be less than durationSecs.";
+            }
+          ])
+          cfg.profiles);
+
+      users.groups.${workerUser} = {};
+      users.groups.${handoffGroup} = lib.mkIf imageRunnerCfg.enable {};
+
+      users.users.${workerUser} = {
         isSystemUser = true;
-        group = imageRunnerUser;
-        extraGroups = [ "render" "video" handoffGroup ];
-        home = "/var/empty";
-        description = "Infernix isolated credential-free image execution runner";
+        group = workerUser;
+        # The render group owns the DRM nodes; video owns the encoder devices.
+        extraGroups = ["render" "video"] ++ lib.optional imageRunnerCfg.enable handoffGroup;
+        home = "/var/lib/infernix-workload";
+        description = "Infernix workload adapter user";
       };
 
-      systemd.tmpfiles.rules = [
-        "d ${socketDir} 2750 ${imageRunnerUser} ${handoffGroup} -"
-      ];
+      systemd.tmpfiles.rules = lib.unique (
+        [
+          (
+            if imageRunnerCfg.enable
+            then "d ${toString cfg.stagingRoot} 2770 ${workerUser} ${handoffGroup} -"
+            else "d ${toString cfg.stagingRoot} 0750 ${workerUser} ${workerUser} -"
+          )
+          "d ${toString cfg.cacheRoot} 0750 ${workerUser} ${workerUser} -"
+        ]
+        ++ lib.optional gpuGateCfg.enable (gpuGate.tmpfilesRule gpuGateCfg.device)
+        ++ lib.optional (cfg.gpuDevice != null) (gpuGate.tmpfilesRule cfg.gpuDevice)
+      );
 
-      # Isolated, credential-free execution core: separate UID, separate mount
-      # namespace (no access to /run/credentials/infernix-workerd.service), and
-      # delegated cgroup v2 subtree so each Qwen child runs in its own sibling
-      # cgroup with MemoryHigh/MemoryMax/MemorySwapMax=0/OOMPolicy=kill.
-      systemd.services.infernix-image-runner = {
-        description = "Infernix isolated host-local image runner";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ]
-          ++ lib.optional (imageRunnerCfg.comfyCleanupSocket != null) "infernix-comfyui-cleanup.service";
+      systemd.services.infernix-workload-migrate = {
+        description = "Prepare the Infernix durable workload schema";
+        wantedBy = ["multi-user.target"];
+        after = ["network-online.target"];
+        wants = ["network-online.target"];
         serviceConfig = {
-          ExecStart = "${imageRunnerCfg.package}/bin/infernix-image-run ${lib.escapeShellArgs runnerArgs}";
-          User = imageRunnerUser;
-          Group = imageRunnerUser;
-          SupplementaryGroups = [ "render" "video" handoffGroup ];
-          UMask = "0007";
-          Delegate = "memory pids";
-          DelegateSubgroup = "runner";
-          MemoryHigh = imageRunnerCfg.memoryHigh;
-          MemoryMax = imageRunnerCfg.memoryMax;
-          MemorySwapMax = imageRunnerCfg.memorySwapMax;
-          ReadWritePaths = [ imageRunnerCfg.stagingRoot socketDir ]
-            ++ lib.optional (imageRunnerCfg.gpuLockPath != null) (builtins.dirOf (toString imageRunnerCfg.gpuLockPath))
-            ++ lib.optional (imageRunnerCfg.comfyCleanupSocket != null) (builtins.dirOf imageRunnerCfg.comfyCleanupSocket);
-          ReadOnlyPaths = [ imageRunnerCfg.registryDir ] ++ map toString imageRunnerCfg.modelDirectories;
-          Restart = "on-failure";
-          RestartSec = 5;
-          KillMode = "control-group";
-          TimeoutStopSec = 60;
+          Type = "oneshot";
+          ExecStart = "${workerExec} --config ${configFile} migrate";
+          EnvironmentFile = databaseEnvironmentFile;
+          Environment = databaseEnvironment;
+          RemainAfterExit = true;
           NoNewPrivileges = true;
-          ProtectSystem = "strict";
           ProtectHome = true;
+          ProtectSystem = "strict";
           PrivateTmp = true;
         };
       };
-    }
-  ))
+
+      systemd.services.infernix-workerd = {
+        description = "Infernix durable workload worker";
+        wantedBy = ["multi-user.target"];
+        after =
+          ["network-online.target" "infernix-workload-migrate.service"]
+          ++ lib.optional imageRunnerCfg.enable "infernix-image-runner.service";
+        wants =
+          ["network-online.target"]
+          ++ lib.optional imageRunnerCfg.enable "infernix-image-runner.service";
+        requires = ["infernix-workload-migrate.service"];
+        serviceConfig =
+          {
+            ExecStart = "${workerExec} --config ${configFile} worker";
+            User = workerUser;
+            Group = workerUser;
+            EnvironmentFile = databaseEnvironmentFile;
+            Environment =
+              databaseEnvironment
+              ++ lib.optional (cfg.hubTokenFile != null)
+              "INFERNIX_HUB_TOKEN_FILE=/run/credentials/infernix-workerd.service/infernix-hub-token"
+              ++ lib.mapAttrsToList
+              (name: _: "${adapterTokenEnv name}=/run/credentials/infernix-workerd.service/${adapterTokenCredential name}")
+              adaptersWithToken
+              ++ lib.optional imageRunnerCfg.enable "INFERNIX_IMAGE_RUNNER_SOCKET=${imageRunnerCfg.socketPath}"
+              ++ lib.optional (cfg.gpuDevice != null) "INFERNIX_GPU_DEVICE=${cfg.gpuDevice}"
+              ++ ["INFERNIX_ADAPTER_CACHE_DIR=${toString cfg.cacheRoot}"];
+            LoadCredential =
+              lib.optional (cfg.hubTokenFile != null) "infernix-hub-token:${cfg.hubTokenFile}"
+              ++ lib.mapAttrsToList
+              (name: adapter: "${adapterTokenCredential name}:${adapter.tokenFile}")
+              adaptersWithToken;
+            StateDirectory = "infernix-workload";
+            # Containment: adapter processes are killed at the unit's ceiling, not
+            # the host's.
+            MemoryMax = cfg.memoryMax;
+            MemorySwapMax = cfg.memorySwapMax;
+            CPUQuota = cfg.cpuQuota;
+            TasksMax = cfg.tasksMax;
+            ReadWritePaths =
+              [cfg.stagingRoot cfg.cacheRoot]
+              ++ map toString cfg.modelDirectories
+              ++ lib.optional (cfg.controlSocket != null && builtins.dirOf cfg.controlSocket != "/run/infernix-workerd") (builtins.dirOf cfg.controlSocket);
+            Restart = "on-failure";
+            RestartSec = 5;
+            KillMode = "mixed";
+            # Coupled to workerd's default cancel_grace_secs (30), plus 30s for lease release.
+            TimeoutStopSec = 60;
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            PrivateTmp = true;
+          }
+          // lib.optionalAttrs (cfg.memoryHigh != null) {
+            MemoryHigh = cfg.memoryHigh;
+          }
+          // lib.optionalAttrs (cfg.controlSocket != null) {
+            RuntimeDirectory = "infernix-workerd";
+            RuntimeDirectoryMode = "0750";
+          };
+      };
+    })
+
+    (mkIf imageRunnerCfg.enable (
+      let
+        runnerArgs =
+          [
+            "--serve-socket"
+            imageRunnerCfg.socketPath
+            "--registry"
+            (toString imageRunnerCfg.registryDir)
+            "--runner-lock"
+            imageRunnerCfg.lockPath
+            "--mem-admit-gib"
+            (toString imageRunnerCfg.memAdmitGib)
+            "--mem-trip-gib"
+            (toString imageRunnerCfg.memTripGib)
+            "--psi-admit-avg10"
+            (toString imageRunnerCfg.psiAdmitAvg10)
+            "--psi-trip-avg10"
+            (toString imageRunnerCfg.psiTripAvg10)
+          ]
+          ++ lib.optionals (imageRunnerCfg.comfyUrl != null) ["--comfy-url" imageRunnerCfg.comfyUrl]
+          ++ lib.optionals (imageRunnerCfg.comfyUnit != null) ["--comfy-unit" imageRunnerCfg.comfyUnit]
+          ++ lib.optionals (imageRunnerCfg.comfyCleanupSocket != null) ["--comfy-cleanup-socket" imageRunnerCfg.comfyCleanupSocket]
+          ++ lib.concatMap (a: ["--comfy-cleanup-cmd" a]) imageRunnerCfg.comfyCleanupCommand
+          ++ lib.optional (imageRunnerCfg.comfyUrl != null && imageRunnerCfg.comfyRequireCleanup) "--comfy-require-cleanup"
+          ++ lib.optionals (imageRunnerCfg.llamaSwapUrl != null) ["--llama-swap-url" imageRunnerCfg.llamaSwapUrl]
+          ++ lib.optionals (imageRunnerCfg.gpuLockPath != null) ["--gpu-lock" (toString imageRunnerCfg.gpuLockPath)]
+          ++ lib.optionals (imageRunnerCfg.backend != null) ["--backend" imageRunnerCfg.backend]
+          ++ lib.optionals (imageRunnerCfg.vramFloorMib != null) ["--vram-floor-mib" (toString imageRunnerCfg.vramFloorMib)]
+          ++ lib.concatMap (a: ["--admission-cmd" a]) imageRunnerCfg.admissionCommand
+          ++ lib.concatMap (a: ["--lease-hook" a]) imageRunnerCfg.leaseHook
+          ++ lib.optional imageRunnerCfg.leaseRequired "--lease-required"
+          ++ lib.optionals (imageRunnerCfg.qwen != null) ([
+              "--qwen-python"
+              (toString imageRunnerCfg.qwen.python)
+              "--qwen-adapter"
+              (toString imageRunnerCfg.qwen.adapterScript)
+              "--qwen-denoiser"
+              (toString imageRunnerCfg.qwen.denoiserDir)
+              "--qwen-snapshot"
+              (toString imageRunnerCfg.qwen.snapshotDir)
+              "--qwen-lightning"
+              (toString imageRunnerCfg.qwen.lightningDir)
+            ]
+            ++ lib.optionals (imageRunnerCfg.backend != null) ["--qwen-backend" imageRunnerCfg.backend]);
+        socketDir = builtins.dirOf imageRunnerCfg.socketPath;
+      in {
+        assertions = [
+          {
+            assertion = imageRunnerCfg.comfyUrl == null || imageRunnerCfg.comfyUnit != null;
+            message = "services.infernix.imageRunner: comfyUrl requires comfyUnit so cgroup limits, InvocationID, and --disable-metadata can be verified.";
+          }
+          {
+            assertion =
+              imageRunnerCfg.comfyUrl
+              == null
+              || !imageRunnerCfg.comfyRequireCleanup
+              || imageRunnerCfg.comfyCleanupSocket != null
+              || imageRunnerCfg.comfyCleanupCommand != [];
+            message = "services.infernix.imageRunner: comfyUrl with comfyRequireCleanup requires comfyCleanupSocket or comfyCleanupCommand.";
+          }
+        ];
+
+        users.groups.${imageRunnerUser} = {};
+        users.groups.${handoffGroup} = {};
+
+        users.users.${imageRunnerUser} = {
+          isSystemUser = true;
+          group = imageRunnerUser;
+          extraGroups = ["render" "video" handoffGroup];
+          home = "/var/empty";
+          description = "Infernix isolated credential-free image execution runner";
+        };
+
+        systemd.tmpfiles.rules = [
+          "d ${socketDir} 2750 ${imageRunnerUser} ${handoffGroup} -"
+        ];
+
+        # Isolated, credential-free execution core: separate UID, separate mount
+        # namespace (no access to /run/credentials/infernix-workerd.service), and
+        # delegated cgroup v2 subtree so each Qwen child runs in its own sibling
+        # cgroup with MemoryHigh/MemoryMax/MemorySwapMax=0/OOMPolicy=kill.
+        systemd.services.infernix-image-runner = {
+          description = "Infernix isolated host-local image runner";
+          wantedBy = ["multi-user.target"];
+          after =
+            ["local-fs.target" "systemd-tmpfiles-setup.service"]
+            ++ lib.optional (imageRunnerCfg.comfyCleanupSocket != null) "infernix-comfyui-cleanup.service";
+          serviceConfig = {
+            ExecStart = "${imageRunnerCfg.package}/bin/infernix-image-run ${lib.escapeShellArgs runnerArgs}";
+            User = imageRunnerUser;
+            Group = imageRunnerUser;
+            SupplementaryGroups = ["render" "video" handoffGroup];
+            UMask = "0007";
+            Delegate = "memory pids";
+            DelegateSubgroup = "runner";
+            MemoryHigh = imageRunnerCfg.memoryHigh;
+            MemoryMax = imageRunnerCfg.memoryMax;
+            MemorySwapMax = imageRunnerCfg.memorySwapMax;
+            ReadWritePaths =
+              [imageRunnerCfg.stagingRoot socketDir]
+              ++ lib.optional (imageRunnerCfg.gpuLockPath != null) (builtins.dirOf (toString imageRunnerCfg.gpuLockPath))
+              ++ lib.optional (imageRunnerCfg.comfyCleanupSocket != null) (builtins.dirOf imageRunnerCfg.comfyCleanupSocket);
+            ReadOnlyPaths = [imageRunnerCfg.registryDir] ++ map toString imageRunnerCfg.modelDirectories;
+            Restart = "on-failure";
+            RestartSec = 5;
+            KillMode = "control-group";
+            TimeoutStopSec = 60;
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+          };
+        };
+      }
+    ))
   ];
 }

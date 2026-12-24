@@ -15,6 +15,8 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+#[cfg(feature = "cluster")]
+pub mod cluster;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
@@ -88,6 +90,7 @@ identifier!(ArtifactDigest, "artifact digest");
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
     Chat,
+    Vision,
     Embeddings,
     Rerank,
 }
@@ -1060,7 +1063,8 @@ pub mod sql {
     pub const RESOURCE_BUSY: &str = super::RESOURCE_BUSY;
 
     /// PostgreSQL schema for durable workload coordination.
-    pub const SCHEMA: &str = r#"
+    pub const SCHEMA: &str = concat!(
+        r#"
 CREATE TABLE IF NOT EXISTS infernix_workload_jobs (
     id TEXT PRIMARY KEY,
     workload TEXT NOT NULL,
@@ -1091,16 +1095,9 @@ CREATE TABLE IF NOT EXISTS infernix_workload_jobs (
 CREATE INDEX IF NOT EXISTS infernix_workload_jobs_claim_idx
     ON infernix_workload_jobs (queue, state, priority DESC, created_at, id);
 
-CREATE TABLE IF NOT EXISTS infernix_workload_workers (
-    id TEXT NOT NULL,
-    boot_id TEXT NOT NULL,
-    capabilities TEXT[] NOT NULL DEFAULT '{}',
-    concurrency INTEGER NOT NULL CHECK (concurrency > 0),
-    drained BOOLEAN NOT NULL DEFAULT FALSE,
-    last_heartbeat TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (id, boot_id)
-);
-"#;
+"#,
+        include_str!("workers.sql")
+    );
 
     /// Additive, idempotent upgrades for ledgers created before the lease and
     /// delivery contracts existed. Run after [`SCHEMA`].
@@ -1115,6 +1112,8 @@ ALTER TABLE infernix_workload_jobs
     ADD COLUMN IF NOT EXISTS busy_releases INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE infernix_workload_jobs
     ADD COLUMN IF NOT EXISTS require_settlement BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE infernix_workload_workers
+    ADD COLUMN IF NOT EXISTS claimed_jobs BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS infernix_workload_jobs_delivery_idx
     ON infernix_workload_jobs (lease_owner)
     WHERE state = 'succeeded' AND delivered_at IS NULL;
@@ -1139,9 +1138,15 @@ UPDATE infernix_workload_workers
  WHERE id = $1 AND boot_id = $2;
 "#;
 
-    /// Claim's terminal-lease maintenance, callable without claiming or probing.
+    /// Also release retryable leases while no workers are running.
     pub const REAP_EXPIRED: &str = r#"
-WITH exhausted AS (
+WITH retryable AS (
+    UPDATE infernix_workload_jobs
+       SET state = 'pending', lease_owner = NULL, lease_boot_id = NULL,
+           lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+     WHERE state = 'leased' AND lease_expires_at <= now()
+       AND cancel_requested_at IS NULL AND attempts < max_attempts
+), exhausted AS (
     UPDATE infernix_workload_jobs AS job
        SET state = 'failed',
            error = COALESCE(error || '; ', '') || 'lease expired after the final attempt' ||
@@ -1186,6 +1191,7 @@ SELECT EXISTS (
        AND cancel_requested_at IS NULL
        AND (not_before IS NULL OR not_before <= now())
        AND requirements <@ $3::text[]
+       AND ('lane-c' = ANY(requirements)) = ('lane-c' = ANY($3::text[]))
        AND attempts < max_attempts
        AND (workload, queue) IN (SELECT * FROM unnest($4::text[], $5::text[]))
        AND EXISTS (
@@ -1243,6 +1249,7 @@ candidate AS (
        AND cancel_requested_at IS NULL
        AND (not_before IS NULL OR not_before <= now())
        AND requirements <@ $3::text[]
+       AND ('lane-c' = ANY(requirements)) = ('lane-c' = ANY($3::text[]))
        AND attempts < max_attempts
        AND (workload, queue) IN (
            SELECT * FROM unnest($6::text[], $7::text[])
@@ -1256,19 +1263,30 @@ candidate AS (
        )
      ORDER BY priority DESC, created_at ASC, id ASC
      FOR UPDATE SKIP LOCKED
-     LIMIT 1
+    LIMIT 1
+),
+claimed AS (
+    UPDATE infernix_workload_jobs AS job
+       SET state = 'leased',
+           attempts = attempts + 1,
+           lease_owner = $1,
+           lease_boot_id = $2,
+           lease_token = $4,
+           lease_expires_at = $5,
+           updated_at = now()
+      FROM candidate
+     WHERE job.id = candidate.id
+    RETURNING job.*
+),
+record_claim AS (
+    UPDATE infernix_workload_workers
+       SET claimed_jobs = claimed_jobs + 1,
+           last_heartbeat = now()
+     WHERE id = $1
+       AND boot_id = $2
+       AND EXISTS (SELECT 1 FROM claimed)
 )
-UPDATE infernix_workload_jobs AS job
-   SET state = 'leased',
-       attempts = attempts + 1,
-       lease_owner = $1,
-       lease_boot_id = $2,
-       lease_token = $4,
-       lease_expires_at = $5,
-       updated_at = now()
-  FROM candidate
- WHERE job.id = candidate.id
-RETURNING job.*;
+SELECT * FROM claimed;
 "#;
 
     /// Heartbeats are fenced by worker, boot, and lease token. The cancel flag
@@ -1741,6 +1759,7 @@ mod tests {
             "delivered_at",
             "not_before",
             "busy_releases",
+            "claimed_jobs",
         ] {
             assert!(
                 sql::MIGRATIONS.contains(&format!("ADD COLUMN IF NOT EXISTS {column}")),
@@ -1748,6 +1767,7 @@ mod tests {
             );
             assert!(sql::SCHEMA.contains(column));
         }
+        assert!(sql::CLAIM.contains("claimed_jobs = claimed_jobs + 1"));
         assert!(sql::CLAIM.contains("not_before IS NULL OR not_before <= now()"));
         assert!(sql::CLAIM.contains("cancel_requested_at IS NULL"));
         assert!(sql::HEARTBEAT.contains("RETURNING cancel_requested_at"));

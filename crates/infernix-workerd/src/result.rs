@@ -51,6 +51,7 @@ pub struct ValidatedArtifact {
     pub path: PathBuf,
     pub sha256: String,
     pub mime: String,
+    pub size: u64,
 }
 
 /// A validated adapter result plus the raw JSON stored in the ledger.
@@ -209,6 +210,7 @@ pub fn validate_result(
             path,
             sha256: digest,
             mime: artifact.mime.clone(),
+            size: artifact.size,
         });
     }
 
@@ -248,13 +250,16 @@ pub fn retained_artifacts(
             path,
             sha256: digest,
             mime: artifact.mime.clone(),
+            size: artifact.size,
         });
     }
     Ok(artifacts)
 }
 
 /// Type-check the required result fields beyond what serde enforces.
-fn check_result_document(result: &AdapterResult) -> std::result::Result<(), ValidationError> {
+pub(crate) fn check_result_document(
+    result: &AdapterResult,
+) -> std::result::Result<(), ValidationError> {
     if !valid_sha256(&result.content_fingerprint) {
         return Err(ValidationError::InvalidFingerprint);
     }
@@ -318,7 +323,7 @@ fn check_telemetry(telemetry: &Value) -> std::result::Result<(), ValidationError
 }
 
 /// `[a-z0-9][a-z0-9_.-]{0,62}` from spec section 2.
-fn valid_source(source: &str) -> bool {
+pub(crate) fn valid_source(source: &str) -> bool {
     let mut characters = source.chars();
     let Some(first) = characters.next() else {
         return false;
@@ -386,13 +391,29 @@ fn resolve_in_staging(
 }
 
 pub fn sha256_file(path: &Path) -> std::result::Result<String, ValidationError> {
-    let bytes = std::fs::read(path).map_err(|_| ValidationError::Unreadable)?;
-    Ok(sha256_bytes(&bytes))
+    let mut file = std::fs::File::open(path).map_err(|_| ValidationError::Unreadable)?;
+    sha256_reader(&mut file).map_err(|_| ValidationError::Unreadable)
+}
+
+pub fn sha256_reader(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(finish_hash(hash));
+        }
+        hash.update(&buf[..n]);
+    }
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    finish_hash(hasher)
+}
+
+pub fn finish_hash(hasher: Sha256) -> String {
     hasher
         .finalize()
         .iter()

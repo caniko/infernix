@@ -1,3 +1,8 @@
+mod control;
+mod health;
+use control::{Deployment, Hub, HubConfig};
+use health::{Decision, Snapshot};
+use std::sync::Mutex;
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -39,6 +44,7 @@ struct Config {
     #[serde(default)]
     request_timeout_secs: Option<u64>,
     backends: Vec<BackendConfig>,
+    hub: Option<HubConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +65,7 @@ struct BackendConfig {
     #[serde(default = "default_max_in_flight")]
     max_in_flight: usize,
     models: Vec<ModelConfig>,
+    cluster: Option<Deployment>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -69,17 +76,29 @@ struct ModelConfig {
     aliases: Vec<String>,
     #[serde(default)]
     capabilities: BTreeSet<Capability>,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    quantization: String,
+    #[serde(default)]
+    supports_vision_input: bool,
+    pinned_projector_sha256: Option<String>,
+    embedding_dimensions: Option<u32>,
+    #[serde(default)]
+    rerank_supported: bool,
 }
 
 struct Backend {
     cfg: BackendConfig,
     in_flight: AtomicUsize,
+    snapshot: Mutex<Snapshot>,
 }
 
 #[derive(Clone)]
 struct AppState {
     client: Client,
     backends: Arc<Vec<Arc<Backend>>>,
+    hub: Option<Arc<Hub>>,
 }
 
 struct SelectedBackend {
@@ -111,17 +130,20 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let config_text = std::fs::read_to_string(&args.config)
         .with_context(|| format!("read config {}", args.config.display()))?;
-    let config: Config = toml::from_str(&config_text)
+    let mut config: Config = toml::from_str(&config_text)
         .with_context(|| format!("parse config {}", args.config.display()))?;
+    control::resolve_endpoints(&mut config)?;
     let addr: SocketAddr = format!("{}:{}", config.listen.host, config.listen.port)
         .parse()
         .context("parse listen address")?;
     let timeout = Duration::from_secs(config.request_timeout_secs.unwrap_or(300));
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .context("build reqwest client")?;
-    let backends = Arc::new(
+    control::validate(&config)?;
+    let backends: Arc<Vec<_>> = Arc::new(
         config
             .backends
             .into_iter()
@@ -129,26 +151,40 @@ async fn main() -> Result<()> {
                 Arc::new(Backend {
                     cfg,
                     in_flight: AtomicUsize::new(0),
+                    snapshot: Mutex::default(),
                 })
             })
             .collect(),
     );
 
-    let state = AppState { client, backends };
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v1/models", get(models))
-        .route("/v1/embeddings", post(embeddings))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/rerank", post(rerank))
-        .with_state(state);
-
+    let hub = config
+        .hub
+        .map(|cfg| Hub::start(cfg, &backends))
+        .transpose()?;
+    let state = AppState {
+        client,
+        backends,
+        hub,
+    };
+    health::start(&state)?;
+    let app = router(state);
     let listener = TcpListener::bind(addr).await?;
     info!("infernix-lb listening on {addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/health", get(readiness))
+        .route("/v1/models", get(models))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/rerank", post(rerank))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -159,11 +195,38 @@ async fn healthz() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
 }
 
-async fn models(State(state): State<AppState>) -> impl IntoResponse {
+// A cold target is routable: requests can enqueue a wake. Do not send traffic
+// to a balancer with no current routing observations.
+async fn readiness(State(state): State<AppState>) -> StatusCode {
+    let routable = state.backends.iter().any(|backend| {
+        let snapshot = backend.snapshot.lock().unwrap();
+        backend.cfg.models.iter().any(|model| {
+            model.capabilities.iter().any(|cap| {
+                matches!(
+                    snapshot.decision(model, *cap, backend.cfg.cluster.is_some()),
+                    Decision::Ready | Decision::Cold
+                )
+            })
+        })
+    });
+    if routable {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut ids = BTreeSet::new();
     for backend in state.backends.iter() {
-        if backend_healthy(&state.client, backend).await {
-            for model in &backend.cfg.models {
+        let snapshot = backend.snapshot.lock().unwrap();
+        for model in &backend.cfg.models {
+            if model.capabilities.iter().any(|&cap| {
+                snapshot.decision(model, cap, backend.cfg.cluster.is_some()) == Decision::Ready
+            }) {
                 ids.insert(model.id.clone());
                 ids.insert(model.name.clone());
                 ids.extend(model.aliases.iter().cloned());
@@ -179,13 +242,32 @@ async fn models(State(state): State<AppState>) -> impl IntoResponse {
             "owned_by": "infernix"
         })).collect::<Vec<_>>()
     }))
+    .into_response()
 }
 
-async fn embeddings(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    state.hub.as_ref().is_none_or(|hub| hub.authorized(headers))
+}
+
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     retrying_buffered_json(state, body, Capability::Embeddings, "/v1/embeddings").await
 }
 
-async fn rerank(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn rerank(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     retrying_buffered_json(state, body, Capability::Rerank, "/v1/rerank").await
 }
 
@@ -200,17 +282,24 @@ async fn retrying_buffered_json(
         Err(response) => return *response,
     };
 
-    let mut exclusions = Vec::new();
+    let mut outcome = Outcome::default();
     let mut attempted = BTreeSet::new();
     for attempt in 0..2 {
-        match select_backend(&state, &requested, capability, &attempted, &mut exclusions).await {
+        match select_backend(
+            &state,
+            &requested,
+            &body,
+            capability,
+            &attempted,
+            &mut outcome,
+        ) {
             Some(selected) => {
                 attempted.insert(selected.backend.cfg.id.clone());
                 let _guard = selected.guard;
                 rewrite_model(&mut body, &selected.model_name);
                 let response =
                     forward_json_buffered(&state.client, &selected.backend, path, &body).await;
-                if response.status().is_success() || attempt == 1 || !retryable(response.status()) {
+                if attempt == 1 || !retryable(response.status()) || no_retry(response.headers()) {
                     return response;
                 }
                 warn!(
@@ -224,26 +313,36 @@ async fn retrying_buffered_json(
         }
     }
 
-    service_unavailable(&requested, exclusions)
+    outcome.response()
 }
 
-async fn chat_completions(State(state): State<AppState>, Json(mut body): Json<Value>) -> Response {
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let requested = match requested_model(&body) {
         Ok(model) => model,
         Err(response) => return *response,
     };
-    let mut exclusions = Vec::new();
-    let attempted = BTreeSet::new();
+    let mut outcome = Outcome::default();
+    let capability = if has_image(&body) {
+        Capability::Vision
+    } else {
+        Capability::Chat
+    };
     let Some(selected) = select_backend(
         &state,
         &requested,
-        Capability::Chat,
-        &attempted,
-        &mut exclusions,
-    )
-    .await
-    else {
-        return service_unavailable(&requested, exclusions);
+        &body,
+        capability,
+        &BTreeSet::new(),
+        &mut outcome,
+    ) else {
+        return outcome.response();
     };
     let guard = selected.guard;
     rewrite_model(&mut body, &selected.model_name);
@@ -269,93 +368,165 @@ async fn chat_completions(State(state): State<AppState>, Json(mut body): Json<Va
     }
 }
 
-async fn select_backend(
+fn has_image(body: &Value) -> bool {
+    let Some(root) = body.as_object() else {
+        return false;
+    };
+    if ["images", "image_data", "pixel_values"]
+        .into_iter()
+        .any(|key| root.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    root.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(message_has_image))
+}
+
+fn message_has_image(message: &Value) -> bool {
+    let Some(map) = message.as_object() else {
+        return false;
+    };
+    if ["images", "image_data", "pixel_values"]
+        .into_iter()
+        .any(|key| map.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    match map.get("content") {
+        Some(Value::Array(parts)) => parts.iter().any(content_part_has_image),
+        Some(Value::Object(part)) => content_part_object_has_image(part),
+        _ => false,
+    }
+}
+
+fn content_part_has_image(part: &Value) -> bool {
+    part.as_object().is_some_and(content_part_object_has_image)
+}
+
+fn content_part_object_has_image(part: &serde_json::Map<String, Value>) -> bool {
+    if part
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.contains("image"))
+    {
+        return true;
+    }
+    if [
+        "image",
+        "images",
+        "image_url",
+        "input_image",
+        "image_data",
+        "pixel_values",
+    ]
+    .into_iter()
+    .any(|key| part.get(key).is_some_and(has_non_empty_payload))
+    {
+        return true;
+    }
+    match part.get("content") {
+        Some(Value::Array(parts)) => parts.iter().any(content_part_has_image),
+        Some(Value::Object(nested)) => content_part_object_has_image(nested),
+        _ => false,
+    }
+}
+
+fn has_non_empty_payload(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    denied: bool,
+    allowed: bool,
+    warming: bool,
+}
+impl Outcome {
+    fn response(self) -> Response {
+        if self.denied && !self.allowed {
+            StatusCode::FORBIDDEN.into_response()
+        } else {
+            service_unavailable(self.warming)
+        }
+    }
+}
+fn select_backend(
     state: &AppState,
-    requested_model: &str,
+    requested: &str,
+    body: &Value,
     capability: Capability,
     attempted: &BTreeSet<String>,
-    exclusions: &mut Vec<Value>,
+    outcome: &mut Outcome,
 ) -> Option<SelectedBackend> {
     let mut candidates = Vec::new();
     for backend in state.backends.iter() {
         if attempted.contains(&backend.cfg.id) {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "already-attempted"
-            }));
             continue;
         }
-
-        let Some(model) = backend.cfg.models.iter().find(|model| {
-            model_matches(model, requested_model) && model.capabilities.contains(&capability)
-        }) else {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "model-or-capability-mismatch"
-            }));
+        let Some(model) = backend
+            .cfg
+            .models
+            .iter()
+            .find(|m| model_matches(m, requested))
+        else {
             continue;
         };
-
-        let in_flight = backend.in_flight.load(Ordering::SeqCst);
-        if in_flight >= backend.cfg.max_in_flight {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "max-in-flight",
-                "in_flight": in_flight,
-                "max_in_flight": backend.cfg.max_in_flight
-            }));
+        if !model.accepts(capability, body) {
+            outcome.denied = true;
             continue;
         }
-
-        if !backend_healthy(&state.client, backend).await {
-            exclusions.push(json!({
-                "backend": backend.cfg.id,
-                "reason": "unhealthy-or-disabled"
-            }));
-            continue;
+        let snapshot = backend.snapshot.lock().unwrap();
+        match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
+            Decision::Denied => outcome.denied = true,
+            Decision::Unavailable => {}
+            decision @ (Decision::Cold | Decision::Ready) => {
+                outcome.allowed = true;
+                candidates.push((
+                    (backend.cfg.cluster.is_some(), backend.cfg.priority),
+                    decision != Decision::Ready,
+                    backend.in_flight.load(Ordering::SeqCst),
+                    std::cmp::Reverse(backend.cfg.weight),
+                    backend,
+                    model,
+                ));
+            }
         }
-
-        candidates.push((
-            backend.cfg.priority,
-            in_flight,
-            std::cmp::Reverse(backend.cfg.weight),
-            backend,
-            model,
-        ));
     }
-
-    candidates.sort_by_key(|(priority, in_flight, weight, _, _)| (*priority, *in_flight, *weight));
-    // The load above only pre-filters; a concurrent request may have taken the
-    // last slot during the health check, so the reservation itself is the gate.
-    for (_, _, _, backend, model) in candidates {
+    candidates.sort_by_key(|(priority, cold, n, weight, _, _)| (*priority, *cold, *n, *weight));
+    for (_, _, _, _, backend, model) in candidates {
+        // Reservation and the transition to draining share one linearization point.
+        let mut snapshot = backend.snapshot.lock().unwrap();
+        match snapshot.decision(model, capability, backend.cfg.cluster.is_some()) {
+            Decision::Ready => {}
+            Decision::Cold => {
+                // Local capacity always precedes cluster startup. Within
+                // the cluster, wake at most the preferred cold target.
+                outcome.warming = outcome.warming
+                    || state
+                        .hub
+                        .as_ref()
+                        .is_some_and(|hub| hub.hint(backend, model, capability, &mut snapshot));
+                continue;
+            }
+            Decision::Denied | Decision::Unavailable => continue,
+        }
         if let Some(guard) = try_reserve_in_flight(backend) {
+            snapshot.last_used = tokio::time::Instant::now();
             return Some(SelectedBackend {
                 backend: Arc::clone(backend),
-                model_name: model.name.clone(),
+                model_name: snapshot.served_model(model, capability),
                 guard,
             });
         }
-        exclusions.push(json!({
-            "backend": backend.cfg.id,
-            "reason": "max-in-flight",
-            "max_in_flight": backend.cfg.max_in_flight
-        }));
     }
     None
-}
-
-async fn backend_healthy(client: &Client, backend: &Backend) -> bool {
-    match client.get(&backend.cfg.health_url).send().await {
-        Ok(response) if response.status().is_success() => true,
-        Ok(response) => {
-            debug!(backend = backend.cfg.id, status = %response.status(), "backend unhealthy");
-            false
-        }
-        Err(error) => {
-            debug!(backend = backend.cfg.id, %error, "backend health request failed");
-            false
-        }
-    }
 }
 
 async fn forward_json_buffered(
@@ -430,24 +601,32 @@ async fn buffered_response(response: reqwest::Response) -> Response {
             *out.headers_mut() = headers;
             out
         }
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": {
-                    "message": format!("backend response read failed: {error}"),
-                    "type": "backend_error"
-                }
-            })),
-        )
-            .into_response(),
+        Err(error) => {
+            let mut out = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": {
+                        "message": format!("backend response read failed: {error}"),
+                        "type": "backend_error"
+                    }
+                })),
+            )
+                .into_response();
+            if no_retry(&headers) {
+                out.headers_mut()
+                    .insert("x-should-retry", HeaderValue::from_static("false"));
+            }
+            out
+        }
     }
 }
 
 fn filtered_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if name == header::CONTENT_TYPE || name == header::CACHE_CONTROL {
-            out.insert(name, value.clone());
+        if name == header::CONTENT_TYPE || name == header::CACHE_CONTROL || name == "x-should-retry"
+        {
+            out.append(name, value.clone());
         }
     }
     if !out.contains_key(header::CONTENT_TYPE) {
@@ -510,16 +689,23 @@ fn retryable(status: StatusCode) -> bool {
     )
 }
 
-fn service_unavailable(model: &str, exclusions: Vec<Value>) -> Response {
+fn no_retry(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-should-retry")
+        .iter()
+        .any(|v| v.as_bytes().eq_ignore_ascii_case(b"false"))
+}
+
+fn service_unavailable(warming: bool) -> Response {
+    let (kind, message) = if warming {
+        ("model_warming", "Model is warming")
+    } else {
+        ("no_backend", "No healthy backend")
+    };
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "error": {
-                "message": format!("no healthy backend available for model `{model}`"),
-                "type": "no_backend",
-                "exclusions": exclusions
-            }
-        })),
+        [("x-should-retry", "false")],
+        Json(json!({"error":{"type":kind,"message":message}})),
     )
         .into_response()
 }
@@ -547,6 +733,12 @@ mod tests {
             name: "qwen3-embedding-8b".to_string(),
             aliases: vec!["qwen3-embedding".to_string()],
             capabilities: BTreeSet::from([Capability::Embeddings]),
+            revision: String::new(),
+            quantization: String::new(),
+            supports_vision_input: false,
+            pinned_projector_sha256: None,
+            embedding_dimensions: Some(1),
+            rerank_supported: false,
         }
     }
 
@@ -614,6 +806,10 @@ mod tests {
         };
         let app = Router::new()
             .route("/healthz", get(mock_healthz))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"jina-reranker-v3"}]})) }),
+            )
             .route("/v1/rerank", post(mock_rerank))
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -634,8 +830,10 @@ mod tests {
                 weight: 1,
                 max_in_flight: 1,
                 models: vec![model],
+                cluster: None,
             },
             in_flight: AtomicUsize::new(0),
+            snapshot: std::sync::Mutex::default(),
         })
     }
 
@@ -645,6 +843,12 @@ mod tests {
             name: name.to_string(),
             aliases: vec!["rerank".to_string()],
             capabilities: BTreeSet::from([Capability::Rerank]),
+            revision: String::new(),
+            quantization: String::new(),
+            supports_vision_input: false,
+            pinned_projector_sha256: None,
+            embedding_dimensions: None,
+            rerank_supported: true,
         }
     }
 
@@ -678,6 +882,7 @@ mod tests {
     async fn rerank_rewrites_only_exact_declared_model() {
         let (base_url, requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -686,6 +891,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -706,12 +912,14 @@ mod tests {
         let (bad_url, bad_requests) = spawn_mock_backend(StatusCode::SERVICE_UNAVAILABLE).await;
         let (good_url, good_requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![
                 test_backend("atlas", bad_url, 10, rerank_model("jina-reranker-v3")),
                 test_backend("nomad", good_url, 20, rerank_model("jina-reranker-v3")),
             ]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -732,6 +940,7 @@ mod tests {
             spawn_mock_backend_with_health(StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK, 0)
                 .await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -740,6 +949,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -760,12 +970,14 @@ mod tests {
                 .await;
         let (fallback_url, fallback_requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![
                 test_backend("atlas", primary_url, 10, rerank_model("jina-reranker-v3")),
                 test_backend("nomad", fallback_url, 20, rerank_model("jina-reranker-v3")),
             ]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -789,6 +1001,7 @@ mod tests {
             .build()
             .unwrap();
         let state = AppState {
+            hub: None,
             client,
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -797,6 +1010,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -814,6 +1028,7 @@ mod tests {
     async fn rerank_mismatch_returns_exclusion_without_substitution() {
         let (base_url, requests) = spawn_mock_backend(StatusCode::OK).await;
         let state = AppState {
+            hub: None,
             client: Client::new(),
             backends: Arc::new(vec![test_backend(
                 "atlas",
@@ -822,6 +1037,7 @@ mod tests {
                 rerank_model("jina-reranker-v3"),
             )]),
         };
+        health::refresh(&state, &Client::new()).await;
 
         let response = retrying_buffered_json(
             state,
@@ -833,5 +1049,230 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nix_generated_vision_config_accepts_image_chat_requests() {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"qwen3-vl-8b"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().await.push(body);
+                        Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+        let toml_cfg = format!(
+            r#"
+request_timeout_secs = 30
+
+[listen]
+host = "127.0.0.1"
+port = 8014
+
+[[backends]]
+id = "atlas"
+base_url = "{base_url}"
+health_url = "{base_url}/healthz"
+priority = 30
+weight = 1
+max_in_flight = 1
+
+[[backends.models]]
+id = "qwen3-vl-8b"
+name = "qwen3-vl-8b"
+aliases = ["vlm"]
+capabilities = ["chat", "vision"]
+supports_vision_input = true
+pinned_projector_sha256 = "{}"
+"#,
+            "a".repeat(64)
+        );
+        let cfg: Config = toml::from_str(&toml_cfg).expect("parse generated TOML");
+        control::validate(&cfg).expect("validate generated TOML");
+        let backends: Arc<Vec<_>> = Arc::new(
+            cfg.backends
+                .into_iter()
+                .map(|b| {
+                    Arc::new(Backend {
+                        cfg: b,
+                        in_flight: AtomicUsize::new(0),
+                        snapshot: std::sync::Mutex::default(),
+                    })
+                })
+                .collect(),
+        );
+        let state = AppState {
+            hub: None,
+            client: Client::new(),
+            backends,
+        };
+        health::refresh(&state, &Client::new()).await;
+
+        let response = chat_completions(
+            State(state),
+            HeaderMap::new(),
+            Json(json!({
+                "model": "qwen3-vl-8b",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_and_schema_image_keys_do_not_require_vision_capability() {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"chat-only"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().await.push(body);
+                        Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+request_timeout_secs = 30
+
+[listen]
+host = "127.0.0.1"
+port = 8014
+
+[[backends]]
+id = "atlas"
+base_url = "{base_url}"
+health_url = "{base_url}/healthz"
+priority = 30
+weight = 1
+max_in_flight = 1
+
+[[backends.models]]
+id = "chat-only"
+name = "chat-only"
+capabilities = ["chat"]
+"#
+        ))
+        .expect("parse TOML");
+        let backends: Arc<Vec<_>> = Arc::new(
+            cfg.backends
+                .into_iter()
+                .map(|b| {
+                    Arc::new(Backend {
+                        cfg: b,
+                        in_flight: AtomicUsize::new(0),
+                        snapshot: std::sync::Mutex::default(),
+                    })
+                })
+                .collect(),
+        );
+        let state = AppState {
+            hub: None,
+            client: Client::new(),
+            backends,
+        };
+        health::refresh(&state, &Client::new()).await;
+
+        let text_with_schemas = json!({
+            "model": "chat-only",
+            "messages": [{"role": "user", "content": "describe tool arguments"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "render_card",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "image": {"type": "string"},
+                            "images": {"type": "array"},
+                            "image_url": {"type": "string"}
+                        }
+                    }
+                }
+            }],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "card",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "image_url": {"type": "string"},
+                            "type": {"const": "image"}
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!has_image(&text_with_schemas));
+
+        let response = chat_completions(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(text_with_schemas),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().await.len(), 1);
+
+        let image_request = json!({
+            "model": "chat-only",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ]
+            }]
+        });
+        assert!(has_image(&image_request));
+        assert!(has_image(&json!({
+            "messages": [{"role": "user", "content": "describe", "images": ["AA=="]}]
+        })));
+        assert!(!has_image(&json!({
+            "messages": [{"role": "user", "content": "describe", "images": []}]
+        })));
+
+        let rejected = chat_completions(State(state), HeaderMap::new(), Json(image_request)).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(requests.lock().await.len(), 1);
     }
 }

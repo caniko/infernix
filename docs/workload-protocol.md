@@ -251,6 +251,14 @@ passwords, warns and skips unreadable files, and leaves passwords unchanged for
 null paths. `extraGrantRoles` covers existing roles (e.g. peer-authenticated
 clients); setup warns and defers missing roles without creating them.
 
+List each non-owner batch controller login in `controllerRoles`. Setup creates
+`infernix_workload_workers` as `ownerRole` if needed and grants those logins
+`DELETE` on that table only. Use a separate login for worker pods.
+
+For a TLS-only remote ledger, set `animationWorker.databaseSslMode = "require"`.
+The worker connects directly and verifies the server name against the host's
+trusted CAs. The default `disable` uses a plaintext proxy for remote hosts.
+
 Grants cover schema usage, table select/insert/update, and sequence usage/select
 on existing objects and on future objects created by `ownerRole`. Removing an
 entry neither

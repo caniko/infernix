@@ -468,6 +468,7 @@ mod tests {
             path: std::path::PathBuf::from("/unused"),
             sha256: "a".repeat(64),
             mime: "image/png".to_owned(),
+            size: 3,
         };
         let outcome =
             deliver_pack_bytes(&http_client().unwrap(), &target, &artifact, b"png".to_vec())
@@ -491,6 +492,7 @@ mod tests {
             path: std::path::PathBuf::from("/unused"),
             sha256: sha.clone(),
             mime: "image/png".to_owned(),
+            size: 3,
         };
 
         // 1. Bare 409 without matching receipt must FAIL (never falsely recorded as delivered).

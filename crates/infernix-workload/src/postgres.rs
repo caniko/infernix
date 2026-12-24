@@ -5,11 +5,12 @@
 //! [`InMemoryQueue`](crate::InMemoryQueue) mirrors the same transitions for
 //! unit tests.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use tokio_postgres::{Client, NoTls, Row, error::SqlState};
+use tokio_postgres::{Client, NoTls, Row, config::SslMode, error::SqlState};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::{
     BusyReleaseOutcome, CancelOutcome, ClaimedJob, EnqueueOutcome, HeartbeatOutcome,
@@ -28,6 +29,10 @@ use crate::{
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PgError {
+    #[error("remote PostgreSQL requires sslmode=require or a local mTLS proxy")]
+    RemotePlaintext,
+    #[error("could not load native roots for PostgreSQL TLS")]
+    MissingTlsRoots,
     #[error(transparent)]
     Database(#[from] tokio_postgres::Error),
     #[error(transparent)]
@@ -48,16 +53,41 @@ pub struct WorkloadClient {
 
 impl WorkloadClient {
     /// Connect with a libpq-style URL or `key=value` connection string.
+    /// Direct remote connections require TLS with a trusted server certificate.
     pub async fn connect(config: &str) -> PgResult<Self> {
-        let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
+        let config: tokio_postgres::Config = config.parse()?;
+        if config.get_ssl_mode() == SslMode::Require {
+            let (tls, _) =
+                MakeRustlsConnect::with_native_certs().map_err(|_| PgError::MissingTlsRoots)?;
+            let (client, connection) = config.connect(tls).await?;
+            return Ok(Self::drive(client, connection));
+        }
+        if (config.get_hosts().is_empty() && config.get_hostaddrs().is_empty())
+            || config.get_hosts().iter().any(|host| match host {
+                tokio_postgres::config::Host::Tcp(host) => !host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(path) => !path.is_absolute(),
+            })
+            || config.get_hostaddrs().iter().any(|ip| !ip.is_loopback())
+        {
+            return Err(PgError::RemotePlaintext);
+        }
+        let (client, connection) = config.connect(NoTls).await?;
+        Ok(Self::drive(client, connection))
+    }
+
+    fn drive(
+        client: Client,
+        connection: impl Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+    ) -> Self {
         tokio::spawn(async move {
             if let Err(error) = connection.await {
                 tracing::warn!(%error, "workload PostgreSQL connection closed");
             }
         });
-        Ok(Self {
-            client: Arc::new(client),
-        })
+        Self::from_client(client)
     }
 
     pub fn from_client(client: Client) -> Self {

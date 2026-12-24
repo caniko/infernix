@@ -12,7 +12,7 @@ publish = false
 anyhow = "1.0"
 axum = "0.7"
 clap = { version = "4.5", features = ["derive", "env"] }
-infernix-workload = { version = "0.1.0", path = "../infernix-workload" }
+infernix-workload = { version = "0.1.0", path = "../infernix-workload", features = ["cluster"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -23,4 +23,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

@@ -20,9 +20,45 @@
       };
 
       capabilities = mkOption {
-        type = types.listOf (types.enum ["chat" "embeddings" "rerank"]);
+        type = types.listOf (types.enum ["chat" "vision" "embeddings" "rerank"]);
         default = [];
         description = "Model capabilities exposed through the Infernix load balancer.";
+      };
+
+      revision = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional model revision pinned for this fleet model.";
+      };
+
+      quantization = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional quantization tag pinned for this fleet model.";
+      };
+
+      supportsVisionInput = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether this fleet model is qualified to serve multimodal image inputs.";
+      };
+
+      pinnedProjectorSha256 = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Pinned 64-hex SHA-256 digest of the multimodal projector required for vision requests.";
+      };
+
+      embeddingDimensions = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Optional fixed output vector dimensionality for embedding models.";
+      };
+
+      rerankSupported = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether this fleet model explicitly supports rerank requests.";
       };
     };
   };

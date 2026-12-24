@@ -21,6 +21,7 @@
           workers.secondary.passwordFile = "/proc/self/cwd/secondary-password";
           workers.peer = {};
           extraGrantRoles = ["fleetix-hub"];
+          controllerRoles = ["infernix_workload_primary"];
         };
       }
     ];
@@ -112,6 +113,10 @@ in
     test "$(admin -d infernix_workload -tA -c "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")" = postgres
     test "$(admin -d postgres -tA -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('infernix_workload_primary', 'infernix_workload_secondary', 'infernix_workload_peer') AND rolcanlogin")" = 3
     worker infernix_workload_peer 'keep this password' -c 'SELECT current_user;'
+    test "$(admin -d infernix_workload -tA -c "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'infernix_workload_workers'::regclass")" = infernix-worker
+    worker infernix_workload_peer 'keep this password' -c "INSERT INTO infernix_workload_workers (id,boot_id,concurrency) VALUES ('infx-job','boot',1)"
+    expect_failure 'permission denied' worker infernix_workload_peer 'keep this password' -c 'DELETE FROM infernix_workload_workers;'
+    test "$(worker infernix_workload_primary "$original" -qtA -c "DELETE FROM infernix_workload_workers WHERE id='infx-job' RETURNING id")" = infx-job
 
     create_objects current_ledger
     exercise_grants infernix_workload_primary "$original" current_ledger
@@ -143,6 +148,9 @@ in
       exercise_grants infernix_workload_secondary 'secondary fixture secret' "$table"
       exercise_grants fleetix-hub 'test peer role' "$table"
     done
+    worker infernix_workload_primary "$rotated" -c 'DELETE FROM infernix_workload_workers;'
+    expect_failure 'permission denied' worker fleetix-hub 'test peer role' -c 'DELETE FROM infernix_workload_workers;'
+    expect_failure 'permission denied' worker infernix_workload_primary "$rotated" -c 'DELETE FROM future_ledger;'
 
     printf '\n' > primary-password
     expect_failure 'infernix_workload_primary: password secret is empty' ${setup}
@@ -153,5 +161,6 @@ in
     fi
     ${setupCustom}
     test "$(admin -d infernix_workload -tA -c "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'custom-ledger'")" = infernix-worker
+    worker infernix_workload_primary "$rotated" -c 'DELETE FROM "custom-ledger".infernix_workload_workers;'
     touch "$out"
   ''

@@ -7,8 +7,10 @@
 }: let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.services.infernix.loadBalancer;
+  catalog = import ../../lib/model-catalog.nix {inherit lib;};
 
   modelSubmodule = types.submodule {
+    imports = [catalog.backendOptions];
     options = {
       name = mkOption {
         type = types.str;
@@ -48,7 +50,7 @@
       pinnedProjectorSha256 = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Pinned 64-hex SHA-256 digest of the multimodal projector required for vision requests.";
+        description = "Pinned 64-hex SHA-256 digest required for llama-server vision models.";
       };
 
       embeddingDimensions = mkOption {
@@ -122,7 +124,8 @@
               lib.mapAttrsToList (modelId: model:
                 {
                   id = modelId;
-                  inherit (model) name aliases capabilities;
+                  inherit (model) name aliases capabilities backend;
+                  vision_mode = model.visionMode;
                 }
                 // lib.optionalAttrs (model.revision != null) {
                   inherit (model) revision;
@@ -210,23 +213,7 @@ in {
 
   config = mkIf cfg.enable {
     assertions =
-      lib.concatLists (
-        lib.mapAttrsToList (
-          backendId: backend:
-            lib.mapAttrsToList (modelId: model: {
-              assertion =
-                !(builtins.elem "vision" model.capabilities)
-                || (
-                  model.supportsVisionInput
-                  && model.pinnedProjectorSha256 != null
-                  && builtins.match "[0-9a-fA-F]{64}" model.pinnedProjectorSha256 != null
-                );
-              message = "services.infernix.loadBalancer.backends.${backendId}.models.${modelId} declares capability \"vision\" without supportsVisionInput = true and a 64-hex pinnedProjectorSha256.";
-            })
-            backend.models
-        )
-        cfg.backends
-      )
+      catalog.modelAssertions "services.infernix.loadBalancer.backends" cfg.backends
       ++ lib.optional (cfg.cluster != null) {
         assertion =
           cfg.cluster.backends

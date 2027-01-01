@@ -73,6 +73,63 @@ pub(super) fn resolve_endpoints(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum VisionMode {
+    #[default]
+    ExternalMmproj,
+    Native,
+}
+
+impl ModelConfig {
+    fn vision_mode(&self) -> VisionMode {
+        self.vision_mode.unwrap_or_default()
+    }
+
+    pub(super) fn qualified_vision(&self) -> bool {
+        self.supports_vision_input
+            && match self.vision_mode() {
+                VisionMode::ExternalMmproj => {
+                    self.pinned_projector_sha256.as_deref().is_some_and(digest)
+                }
+                VisionMode::Native => self.pinned_projector_sha256.is_none(),
+            }
+    }
+
+    fn validate_backend(&self, deployed: Option<&str>) -> Result<()> {
+        let backend = self
+            .backend
+            .as_deref()
+            .or(deployed)
+            .unwrap_or("llama-server");
+        let vision = self.capabilities.contains(&Capability::Vision);
+        ensure!(
+            deployed.is_none_or(|kind| kind == backend),
+            "model {} backend conflicts with deployment",
+            self.id
+        );
+        ensure!(
+            match (backend, self.vision_mode()) {
+                ("llama-server", VisionMode::ExternalMmproj) => true,
+                ("vllm", VisionMode::Native) => self.pinned_projector_sha256.is_none(),
+                // Legacy text-only deployments specified only cluster.backend_kind.
+                ("vllm", VisionMode::ExternalMmproj) => {
+                    self.backend.is_none() && self.vision_mode.is_none() && !vision
+                }
+                _ => false,
+            },
+            "model {} has incompatible backend, vision_mode or projector",
+            self.id
+        );
+        ensure!(
+            !vision || self.qualified_vision(),
+            "model {} requires supports_vision_input and, for llama-server, a 64-hex pinned_projector_sha256",
+            self.id
+        );
+        Ok(())
+    }
+}
+
 pub fn validate(config: &Config) -> Result<()> {
     let mut ids = BTreeSet::new();
     let mut deployments = BTreeSet::new();
@@ -99,6 +156,7 @@ pub fn validate(config: &Config) -> Result<()> {
         let mut names = BTreeSet::new();
         for m in &b.models {
             ensure!(names.insert(&m.id), "duplicate model");
+            m.validate_backend(b.cluster.as_ref().map(|d| d.backend_kind.as_str()))?;
             if b.cluster.is_some() {
                 ensure!(
                     !m.revision.is_empty()
@@ -381,8 +439,10 @@ impl Hub {
                 Capability::Chat => true,
                 Capability::Vision => {
                     v["supports_vision_input"] == true
-                        && v["pinned_projector_sha256"].as_str()
-                            == m.pinned_projector_sha256.as_deref()
+                        && match &m.pinned_projector_sha256 {
+                            Some(pin) => v["pinned_projector_sha256"] == *pin,
+                            None => v["pinned_projector_sha256"].is_null(),
+                        }
                 }
                 Capability::Rerank => v["rerank_supported"] == true,
                 Capability::Embeddings => {
@@ -485,7 +545,10 @@ fn pinned_args(args: &[&str], d: &Deployment, m: &ModelConfig) -> bool {
             | "--model-dir"
             | "--revision" => return false,
             "--mmproj" | "-mm" => {
-                if has_projector || !next.is_some_and(|p| local(p) && projector(p)) {
+                if d.backend_kind != "llama-server"
+                    || has_projector
+                    || !next.is_some_and(|p| local(p) && projector(p))
+                {
                     return false;
                 }
                 has_projector = true;
@@ -843,5 +906,76 @@ async fn reconcile<'a>(
         Ok(Action::Idle(wake_id))
     } else {
         Ok(Action::None)
+    }
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+
+    fn config(fields: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+            [listen]
+            host = "127.0.0.1"
+            port = 8014
+            [[backends]]
+            id = "local"
+            base_url = "http://localhost:8013"
+            health_url = "http://localhost:8020/healthz"
+            [[backends.models]]
+            id = "vl"
+            name = "vl"
+            capabilities = ["vision"]
+            supports_vision_input = true
+            {fields}
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn native_vllm_vision_needs_no_projector() {
+        let mut cfg = config("backend = 'vllm'\nvision_mode = 'native'");
+        validate(&cfg).unwrap();
+        let m = &mut cfg.backends[0].models[0];
+        assert!(m.accepts(Capability::Vision, &json!({"images":["data:..."]})));
+        assert!(!m.accepts(Capability::Vision, &json!({"revision":"wrong"})));
+        m.supports_vision_input = false;
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn reject_mismatched_modes_and_projectors() {
+        for fields in [
+            "backend = 'llama-server'",
+            "backend = 'llama-server'\nvision_mode = 'native'",
+            "backend = 'vllm'\nvision_mode = 'external-mmproj'",
+            "backend = 'vllm'\nvision_mode = 'native'\npinned_projector_sha256 = 'invalid'",
+            "pinned_projector_sha256 = 'invalid'",
+        ] {
+            assert!(validate(&config(fields)).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn legacy_text_deployment_does_not_allow_explicit_external_mode() {
+        let mut cfg = config("");
+        let m = &mut cfg.backends[0].models[0];
+        m.capabilities = BTreeSet::from([Capability::Chat]);
+        m.supports_vision_input = false;
+        m.validate_backend(Some("vllm")).unwrap();
+        m.vision_mode = Some(VisionMode::ExternalMmproj);
+        assert!(m.validate_backend(Some("vllm")).is_err());
+    }
+
+    #[test]
+    fn legacy_toml_defaults_to_external_mmproj() {
+        let cfg = config(&format!("pinned_projector_sha256 = '{}'", "a".repeat(64)));
+        validate(&cfg).unwrap();
+        let m = &cfg.backends[0].models[0];
+        assert_eq!(m.vision_mode(), VisionMode::ExternalMmproj);
+        assert!(m.accepts(Capability::Vision, &Value::Null));
+        assert!(validate(&config("")).is_err());
     }
 }

@@ -151,13 +151,7 @@ impl ModelConfig {
             && (!has_image(body) || cap == Capability::Vision)
             && match cap {
                 Capability::Chat => true,
-                Capability::Vision => {
-                    self.supports_vision_input
-                        && self
-                            .pinned_projector_sha256
-                            .as_deref()
-                            .is_some_and(control::digest)
-                }
+                Capability::Vision => self.qualified_vision(),
                 Capability::Embeddings => match self.embedding_dimensions {
                     Some(d) => d > 0 && body.get("dimensions").is_none_or(|v| v == d),
                     None => self.revision.is_empty() && body.get("dimensions").is_none(),

@@ -1,5 +1,25 @@
 {lib}: let
   inherit (lib) attrValues filterAttrs mapAttrs optionalAttrs removeAttrs replaceStrings;
+  contract = import ./vllm-contract.nix;
+  backendOf = model: model.backend or contract.defaultBackend;
+  modeOf = model: model.visionMode or contract.defaultVisionMode.${backendOf model};
+
+  validModel = model: let
+    backend = backendOf model;
+    pin = model.pinnedProjectorSha256 or null;
+  in
+    builtins.elem backend contract.backendKinds
+    && modeOf model == contract.defaultVisionMode.${backend}
+    && (backend == "vllm" -> pin == null && (model.projector or null) == null)
+    && (builtins.elem "vision" (model.capabilities or [])
+      -> (
+        (model.supportsVisionInput or false)
+        && (backend == "vllm" || (pin != null && builtins.match "[0-9a-fA-F]{64}" pin != null))
+      ));
+
+  checkedModel = render: name: model:
+    assert lib.assertMsg (validModel model) "Invalid backend, vision mode or projector for model ${name}.";
+      render name model;
 
   stripPkl = attrs:
     if builtins.isAttrs attrs
@@ -14,28 +34,56 @@
   renderArg = modelsDir: arg:
     replaceStrings ["{modelsDir}"] [(toString modelsDir)] arg;
 
-  renderLlamaSwapModel = modelsDir: _name: model: let
+  renderLlamaSwapModel = modelsDir: name: model: let
     cleaned = stripPkl model;
+    extraArgs = map (renderArg modelsDir) (cleaned.extraArgs or []);
+    extraFiles = map stripPkl (cleaned.extraFiles or []);
+    projector = builtins.match ".* (--mmproj|-mm)(=| )(([^ ]*/)?mmproj[^ /]*[.]gguf) .*" " ${lib.concatStringsSep " " extraArgs} ";
+    hasProjector =
+      projector
+      != null
+      && lib.any (entry:
+        "${toString modelsDir}/${entry.file}"
+        == builtins.elemAt projector 2
+        && (entry.sha256 or model.pinnedProjectorSha256) == model.pinnedProjectorSha256)
+      extraFiles;
   in
-    {
-      inherit (cleaned) repo;
-      inherit (cleaned) file;
-      inherit (cleaned) ctxSize;
-      ttl = cleaned.ttl or 300;
-      aliases = cleaned.aliases or [];
-      extraArgs = map (renderArg modelsDir) (cleaned.extraArgs or []);
-      extraFiles = map stripPkl (cleaned.extraFiles or []);
-    }
-    // optionalAttrs (cleaned ? draft && cleaned.draft != null) {
-      draft = stripPkl cleaned.draft;
-    };
+    assert lib.assertMsg (!(builtins.elem "vision" (model.capabilities or [])) || hasProjector) "Vision model ${name} requires --mmproj pointing to a declared mmproj*.gguf in extraFiles.";
+      {
+        inherit (cleaned) repo;
+        inherit (cleaned) file;
+        inherit (cleaned) ctxSize;
+        ttl = cleaned.ttl or 300;
+        aliases = cleaned.aliases or [];
+        inherit extraArgs extraFiles;
+      }
+      // optionalAttrs (cleaned ? draft && cleaned.draft != null) {
+        draft = stripPkl cleaned.draft;
+      };
 
   hasLlamaSwapPayload = model:
-    model ? repo && model ? file && model ? ctxSize;
+    backendOf model == "llama-server" && model ? repo && model ? file && model ? ctxSize;
+
+  renderVllmLocalModel = rootDir: name: model: let
+    inherit (model) snapshot;
+    servedName = model.name or name;
+    revision = model.revision or null;
+  in
+    assert lib.assertMsg (contract.validVisionProfile model) "Invalid native vLLM snapshot for ${name}.";
+      lib.filterAttrs (_: value: value != null) (removeAttrs (stripPkl snapshot) ["repo" "rev" "files"])
+      // {
+        # Discovery advertises the served ID, not a separate revision field.
+        id = servedName + lib.optionalString (revision != null && revision != "") "@${revision}";
+        snapshotDir = "${toString rootDir}/${name}/${snapshot.rev}";
+        aliases = model.aliases or [];
+        ttlSeconds = model.ttl or contract.localArbitrationContract.idleTtlSeconds;
+      };
 
   renderFleetModel = name: model:
     {
       name = model.name or name;
+      backend = backendOf model;
+      visionMode = modeOf model;
       aliases = model.fleetAliases or (model.aliases or []);
       capabilities = model.capabilities or [];
     }
@@ -66,20 +114,53 @@
     ctxSize = spec.ctxSize or model.ctxSize;
   };
 in {
+  backendOptions = {config, ...}: {
+    options = {
+      backend = lib.mkOption {
+        type = lib.types.enum contract.backendKinds;
+        default = contract.defaultBackend;
+        description = "Inference engine serving this model.";
+      };
+      visionMode = lib.mkOption {
+        type = lib.types.enum contract.visionModes;
+        default = contract.defaultVisionMode.${config.backend};
+        defaultText = lib.literalExpression ''if config.backend == "vllm" then "native" else "external-mmproj"'';
+        description = "How the engine handles image inputs.";
+      };
+    };
+  };
+
+  modelAssertions = prefix: backends:
+    lib.concatLists (lib.mapAttrsToList (id: backend:
+        lib.mapAttrsToList (name: model: {
+          assertion = validModel model;
+          message = "${prefix}.${id}.models.${name}: vision requires supportsVisionInput; use llama-server/external-mmproj with a 64-hex pinnedProjectorSha256 or vllm/native without a projector.";
+        })
+        backend.models)
+      backends);
+
   mkLlamaSwapModels = {
     catalog,
     host,
     modelsDir,
   }:
-    mapAttrs (renderLlamaSwapModel modelsDir)
+    mapAttrs (checkedModel (renderLlamaSwapModel modelsDir))
     (filterAttrs (_: hasLlamaSwapPayload) (modelsForHost catalog host));
+
+  mkVllmLocalModels = {
+    catalog,
+    host,
+    rootDir,
+  }:
+    mapAttrs (renderVllmLocalModel rootDir)
+    (filterAttrs (_: model: backendOf model == "vllm" && (model.enabled or true)) (modelsForHost catalog host));
 
   mkFleetModels = {
     catalog,
     host,
   }:
-    mapAttrs renderFleetModel
-    (filterAttrs (_: model: model ? capabilities) (modelsForHost catalog host));
+    mapAttrs (checkedModel renderFleetModel)
+    (filterAttrs (_: model: model ? capabilities && (model.enabled or true) && (model.routeEligible or true)) (modelsForHost catalog host));
 
   mkHmEndpointModels = {
     catalog,

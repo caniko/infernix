@@ -5,8 +5,10 @@
 }: let
   inherit (lib) mkEnableOption mkIf mkMerge mkOption types;
   cfg = config.services.infernix.fleet;
+  catalog = import ../../lib/model-catalog.nix {inherit lib;};
 
   modelSubmodule = types.submodule {
+    imports = [catalog.backendOptions];
     options = {
       name = mkOption {
         type = types.str;
@@ -46,7 +48,7 @@
       pinnedProjectorSha256 = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Pinned 64-hex SHA-256 digest of the multimodal projector required for vision requests.";
+        description = "Pinned 64-hex SHA-256 digest required for llama-server vision models.";
       };
 
       embeddingDimensions = mkOption {
@@ -200,7 +202,8 @@ in {
           assertion = nodeAddress name node != null;
           message = "services.infernix.fleet.nodes.${name} must set address or legacy lanIp.";
         })
-        cfg.nodes;
+        cfg.nodes
+        ++ catalog.modelAssertions "services.infernix.fleet.nodes" cfg.nodes;
     }
 
     (mkIf cfg.loadBalancer.enable {

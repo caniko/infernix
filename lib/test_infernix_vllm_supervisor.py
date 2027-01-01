@@ -1,6 +1,7 @@
 """Exercise the real supervisor, loopback HTTP, process groups and flock inodes."""
 
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -111,18 +112,23 @@ class SupervisorTest(unittest.TestCase):
         exe.chmod(0o700)
         models = []
         for name in ("a", "b", "held", "slow", "trickle", "crash", "stubborn", "detached", "cold"):
-            directory = root / name
-            directory.mkdir()
+            rev = "a" * 40
+            directory = root / name / rev
+            directory.mkdir(parents=True)
+            manifest = dict(schemaVersion=1, repo="test/vision", rev=rev, modelId=name, files=[])
+            for file in ("config.json", "model.safetensors"):
+                data = file.encode()
+                (directory / file).write_bytes(data)
+                manifest["files"].append(dict(file=file, sizeBytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
             if name != "cold":
-                (directory / "COMPLETE.json").write_text("{}")
-            models.append(dict(id=name, snapshotDir=str(directory), maxModelLen=16384,
+                (directory / "COMPLETE.json").write_text(json.dumps(manifest))
+            models.append(dict(id=name, snapshotDir=str(directory), manifest=manifest, maxModelLen=16384,
                                gpuMemoryUtilization=0.8, startupTimeoutSeconds=0.4 if name == "slow" else 5))
             if name in ("b", "stubborn"):
                 models[-1]["ttlSeconds"] = 0.25
         models[0].update(aliases=["vision"], enforceEager=True, quantization="awq",
                          limitMmPerPrompt={"image": 2}, mmProcessorKwargs={"crop": False},
                          toolCallParser="hermes", extraArgs=["--dtype", "bfloat16"])
-        models[-1].update(manifest={"repo": "pinned"})
         self.models = models
         with socket.socket() as public, socket.socket() as child:
             public.bind((HOST, 0))
@@ -233,7 +239,7 @@ class SupervisorTest(unittest.TestCase):
         start, = self.starts()
         self.assertEqual(start["env"], ["1", "1", "1"])
         self.assertEqual(start["argv"], [
-            "serve", str(self.root / "a"), "--host", HOST, "--port", str(self.child_port),
+            "serve", self.models[0]["snapshotDir"], "--host", HOST, "--port", str(self.child_port),
             "--served-model-name", "a", "--max-model-len", "16384", "--gpu-memory-utilization", "0.8",
             "--enforce-eager", "--quantization", "awq", "--limit-mm-per-prompt", '{"image":2}',
             "--mm-processor-kwargs", '{"crop":false}', "--enable-auto-tool-choice", "--tool-call-parser", "hermes",
@@ -371,18 +377,26 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(self.starts(), [])
 
     def test_requires_matching_regular_marker(self):
-        marker = self.root / "cold" / "COMPLETE.json"
-        for case in ("missing", "symlink", "wrong pins"):
+        model = self.models[-1]
+        marker = Path(model["snapshotDir"]) / "COMPLETE.json"
+        for case in ("missing", "symlink", "wrong pins", "wrong digest", "missing weight"):
             if case == "symlink":
-                marker.symlink_to(self.root / "a" / "COMPLETE.json")
+                marker.symlink_to(Path(self.models[0]["snapshotDir"]) / "COMPLETE.json")
             if case == "wrong pins":
                 marker.unlink()
                 marker.write_text("{}")
+            if case == "wrong digest":
+                pins = json.loads(json.dumps(model["manifest"]))
+                pins["files"][0]["sha256"] = "0" * 64
+                marker.write_text(json.dumps(pins))
+            if case == "missing weight":
+                marker.write_text(json.dumps(model["manifest"]))
+                (marker.parent / "model.safetensors").unlink()
             status, body = self.post("cold")
             self.assertEqual((status, body["error"]["code"]), (503, "model_not_provisioned"))
             self.assert_released()
         self.assertEqual(self.starts(), [])
-        marker.write_text('{"repo":"pinned"}')
+        (marker.parent / "model.safetensors").write_bytes(b"model.safetensors")
         self.assertEqual(self.post("cold")[0], 200)
 
     def test_startup_timeout_and_early_exit_with_orphan(self):

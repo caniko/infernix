@@ -61,7 +61,7 @@ class Backend:
                     self.active = None
                 if self.after_unload:
                     self.after_unload()
-            elif method == "POST":
+            elif method == "POST" or path.startswith("/upstream/"):
                 self.body = await reader.readexactly(int(headers["Content-Length"]))
                 self.events.append((self.model, path))
                 if self.drop_startup:
@@ -327,6 +327,51 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sse["token_chunks"], 2)
         self.assertIsNotNone(sse["ttft_ms"])
         self.assertNotIn("data: one", logs)
+
+    async def test_upstream_paths_reserve_llama_without_a_model_field(self):
+        prefix = "/upstream/humanizer-12b/"
+        for method, path, body in (
+            ("POST", "completion", b'{"prompt":"hello"}'),
+            ("POST", "tokenize", b'{"content":"hello"}'),
+            ("GET", "health", b""),
+        ):
+            self.vllm.active = VLLM
+            self.hold.touch()
+            self.assert_denied(await self.request(method, prefix + path, body))
+            self.assertEqual(self.vllm.active, VLLM)
+            self.hold.unlink()
+            self.assertEqual((await self.request(method, prefix + path, body))[0], 200)
+            self.assertEqual(self.events[-2:], [(VLLM, "unload"), (LLAMA, prefix + path)])
+            self.assertEqual(self.llama.body, body)
+        self.assertEqual((await self.request("GET", "/upstream/vision/health"))[0], 400)
+
+    async def test_hold_evicts_on_last_stream_release(self):
+        async with asyncio.timeout(5):
+            body = json.dumps({"model": VLLM, "stream": True}).encode()
+            stream, _ = await self.connect("POST", CHAT, body)
+            self.addCleanup(self.vllm.finish_stream.set)
+            await stream.readuntil(b"one\n\n")
+            self.assert_denied(await self.request("GET", "/upstream/humanizer-12b/health"))
+            self.hold.touch()
+            self.assert_denied(await self.request("GET", "/unload"))
+            self.assertEqual(self.vllm.active, VLLM)
+            self.vllm.finish_stream.set()
+            self.assertIn(b"[DONE]", await stream.read())
+            self.assertIsNone(self.vllm.active)
+            self.assert_denied(await self.chat(VLLM))
+
+    async def test_cancelled_llama_stream_stays_warm_but_drains_for_vllm(self):
+        async with asyncio.timeout(5):
+            body = json.dumps({"model": LLAMA, "stream": True, "silent": True}).encode()
+            reader, writer = await self.connect("POST", CHAT, body)
+            await reader.readuntil(b"one\n\n")
+            writer.close()
+            await self.llama.disconnected.wait()
+            self.used.write_text(str(7 << 30))
+            self.assertEqual((await self.chat(LLAMA))[0], 200)
+            self.used.write_text("0")
+            self.assertEqual((await self.chat(VLLM))[0], 200)
+            self.assertEqual(self.events, [(LLAMA, CHAT), (LLAMA, CHAT), (LLAMA, "unload"), (VLLM, CHAT)])
 
     async def test_disconnect_cancels_silent_sse_and_allows_switch(self):
         async with asyncio.timeout(5):

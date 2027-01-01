@@ -6,7 +6,7 @@
   ...
 }: let
   inherit (lib) mkOption types;
-  inherit (import ../../lib/vllm-contract.nix) localArbitrationContract hfSnapshotContract;
+  inherit (import ../../lib/vllm-contract.nix) localArbitrationContract hfSnapshotContract isHfSnapshotSpec;
   contract = localArbitrationContract;
   cfg = config.services.infernix.vllmLocal;
   gpu = config.services.infernix.gpu or {};
@@ -35,7 +35,7 @@
       manifest = mkOption {
         type = types.nullOr (types.attrsOf (pkgs.formats.json {}).type);
         default = null;
-        description = "Expected COMPLETE.json for snapshots provisioned here or on another host.";
+        description = "Pinned COMPLETE.json, required unless the matching local modelFetch job supplies it.";
       };
       maxModelLen = mkOption {type = types.ints.positive;};
       gpuMemoryUtilization = mkOption {
@@ -98,7 +98,7 @@
       then model.manifest
       else jobManifest (builtins.head matches);
   in
-    removeAttrs model ["manifest"] // lib.optionalAttrs (manifest != null) {inherit manifest;};
+    model // {inherit manifest;};
 in {
   options.services.infernix.vllmLocal = {
     enable = lib.mkEnableOption "on-demand offline vLLM serving";
@@ -204,11 +204,17 @@ in {
         assertion = lib.all (model: let
           matches = jobsByDir.${model.snapshotDir} or [];
           job = builtins.head matches;
+          inherit (renderModel model) manifest;
         in
-          matches == []
-          || (builtins.length matches == 1 && job.lockPath == cfg.modelLockPath
-            && (model.manifest == null || model.manifest == jobManifest job))) models;
-        message = "vllmLocal and modelFetch must agree on one publisher, lock and manifest per snapshot.";
+          manifest != null
+          && (manifest.schemaVersion or null) == 1
+          && (manifest.modelId or null) == baseNameOf (dirOf model.snapshotDir)
+          && (manifest.rev or null) == baseNameOf model.snapshotDir
+          && isHfSnapshotSpec (manifest // {inherit (model) maxModelLen gpuMemoryUtilization;})
+          && (matches == []
+            || (builtins.length matches == 1 && job.lockPath == cfg.modelLockPath
+              && (model.manifest == null || model.manifest == manifest)))) models;
+        message = "vllmLocal needs an explicit pinned snapshot or a matching modelFetch publisher, lock and manifest.";
       }
       {
         assertion = cfg.port != cfg.childPort;

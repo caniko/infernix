@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 INFERENCE_PATHS = (
     "/v1/chat/completions",
@@ -694,9 +694,12 @@ class LocalArbiter:
             await asyncio.sleep(0.05)
         self.needs_drain.discard(address)
 
-    async def unload(self) -> None:
+    async def unload(self, *, held_model: str | None = None) -> None:
         try:
             async with asyncio.timeout(URGENT_TIMEOUT), self.mutex:
+                # Don't evict a new resident if GameMode ended during the wait.
+                if held_model is not None and not self.hold_reason(held_model):
+                    return
                 if self.reservations:
                     raise AdmissionDenied("inference in progress")
                 results = await asyncio.gather(
@@ -716,6 +719,14 @@ class LocalArbiter:
     async def read_inference(self, reader, headers, endpoint) -> tuple[str, bytes | bytearray]:
         small = endpoint in ("/v1/embeddings", "/v1/rerank", "/embedding", "/rerank")
         body = await read_entity(reader, headers, 2 * 1024 * 1024 if small else BODY_LIMIT)
+        if endpoint.startswith("/upstream/"):
+            # llama-swap takes the model from the path, even for GET /health
+            # and raw llama.cpp requests with no OpenAI model field.
+            name = endpoint.split("/", 3)[2]
+            canonical = self.gates.canonical(name)
+            if not name or canonical in self.gates.vllm_models:
+                raise ValueError("invalid llama-swap upstream model")
+            return canonical, body
         payload = json.loads(body)
         model = payload.get("model") if isinstance(payload, dict) else None
         if not isinstance(model, str) or not model.strip():
@@ -732,7 +743,7 @@ class LocalArbiter:
             body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
         return canonical, body
 
-    def check_holds(self, model: str) -> None:
+    def hold_reason(self, model: str) -> str | None:
         gate = self.gates.by_model.get(model, {})
         for path in (*self.gates.hold_paths, *gate.get("hold_paths", [])):
             try:
@@ -740,8 +751,13 @@ class LocalArbiter:
             except FileNotFoundError:
                 continue
             except OSError:
-                raise AdmissionDenied("cannot verify holds") from None
-            raise AdmissionDenied(f"hold active ({os.path.basename(path)})")
+                return "cannot verify holds"
+            return f"hold active ({os.path.basename(path)})"
+        return None
+
+    def check_holds(self, model: str) -> None:
+        if reason := self.hold_reason(model):
+            raise AdmissionDenied(reason)
 
     async def reserve(self, canonical: str, lease: contextlib.ExitStack) -> tuple[tuple[str, int], bool]:
         gate = self.gates.by_model.get(canonical, {})
@@ -864,8 +880,9 @@ class ObserveProxy:
             initial_body = raw_head[sep_idx + 4 :]
 
         method, path, headers = parse_request_head(head_part)
-        observe = method.upper() == "POST" and is_inference_path(path)
-        endpoint = path.split("?", 1)[0]
+        endpoint = unquote(path.split("?", 1)[0])
+        upstream = endpoint.startswith("/upstream/")
+        observe = upstream or (method.upper() == "POST" and is_inference_path(endpoint))
         dual_request = self.arbiter is not None and observe
 
         request_id = uuid.uuid4().hex
@@ -904,6 +921,7 @@ class ObserveProxy:
         target = (self.upstream_host, self.upstream_port)
         lease = contextlib.ExitStack() if dual_request else None
         pending = False
+        reserved = False
 
         try:
             if self.arbiter and method == "GET" and endpoint == "/v1/models":
@@ -930,6 +948,7 @@ class ObserveProxy:
                     await client_writer.drain()
                     return
                 target, hit = await self.arbiter.reserve(model, lease)
+                reserved = True
                 if target == self.arbiter.vllm and hit:
                     # A health snapshot isn't a lease. Don't let a TTL race
                     # turn a warm admission into an unchecked cold launch.
@@ -943,10 +962,13 @@ class ObserveProxy:
                     filtered[0] = filtered[0].replace(endpoint, mapped, 1)
                 filtered.append(f"Content-Length: {len(buffered_wire_body)}")
             elif observe and self.gates.enabled:
-                decoded_body, buffered_wire_body = await read_full_request_body(
-                    client_reader, initial_body, headers
-                )
-                requested_model = extract_model_from_json_body(decoded_body)
+                if upstream:
+                    requested_model = endpoint.split("/", 3)[2]
+                else:
+                    decoded_body, buffered_wire_body = await read_full_request_body(
+                        client_reader, initial_body, headers
+                    )
+                    requested_model = extract_model_from_json_body(decoded_body)
                 if requested_model:
                     gate_denied_reason = self.gates.check(
                         requested_model, self.upstream_host, self.upstream_port
@@ -1090,10 +1112,17 @@ class ObserveProxy:
                         upstream_writer.transport.abort()
                     else:
                         upstream_writer.close()
-            if pending:
+            # Cancelling an established llama.cpp response stops generation,
+            # not residency. A peer switch still probes and drains llama-swap.
+            if pending and (target == self.arbiter.vllm or status_code != 200):
                 self.arbiter.needs_drain.add(target)
             if lease is not None:
                 lease.close()
+                if reserved and not self.arbiter.reservations and self.arbiter.hold_reason(model):
+                    try:
+                        await self.arbiter.unload(held_model=model)
+                    except AdmissionDenied as error:
+                        print(f"deferred hold eviction failed: {error}", file=sys.stderr)
             with contextlib.suppress(OSError):
                 client_writer.close()
             if observe:

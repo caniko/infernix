@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import runpy
 import select
 import signal
@@ -63,10 +64,30 @@ def check_snapshot(model):
             raise ValueError("snapshot path contains a symlink")
         if not stat.S_ISREG(marker.lstat().st_mode):
             raise ValueError("invalid completion marker")
-        # The catalog can pin an externally provisioned snapshot, too.
-        if "manifest" in model and json.loads(marker.read_bytes()) != model["manifest"]:
+        # The publisher verifies the file digests before its atomic rename.
+        # Under the shared lock, admit only that exact pinned revision.
+        manifest = model.get("manifest")
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schemaVersion") != 1
+            or not manifest.get("repo")
+            or manifest.get("modelId") != root.parent.name
+            or manifest.get("rev") != root.name
+            or not re.fullmatch("[0-9a-f]{40}", root.name)
+            or not manifest.get("files")
+            or json.loads(marker.read_bytes()) != manifest
+        ):
             raise ValueError("snapshot pins differ")
-    except (OSError, ValueError) as error:
+        for entry in manifest["files"]:
+            path = root / entry["file"]
+            if not path.is_relative_to(root) or ".." in path.parts or not re.fullmatch("[0-9a-f]{64}", entry["sha256"]):
+                raise ValueError("invalid file pin")
+            if any(not stat.S_ISDIR(p.lstat().st_mode) for p in path.parents if p.is_relative_to(root)):
+                raise ValueError("invalid snapshot directory")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != entry["sizeBytes"]:
+                raise ValueError("snapshot file missing or changed")
+    except (OSError, ValueError, KeyError, TypeError) as error:
         raise Failure("model_not_provisioned") from error
 
 

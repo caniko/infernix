@@ -170,6 +170,11 @@
     destDir = "${rootDir}/";
   };
   standalone = evalHost {services.infernix.vllmLocal = localProfiles;};
+  missingManifest = evalHost {
+    services.infernix.vllmLocal = localProfiles // {
+      models = lib.mapAttrs (_: model: removeAttrs model ["manifest"]) localProfiles.models;
+    };
+  };
   drift = evalHost {
     services.infernix = {
       vllmLocal = localProfiles;
@@ -351,6 +356,7 @@ in
   assert rejectsUnpinned "fleet.nodes";
   assert rejectsUnpinned "loadBalancer.backends";
   assert lib.any (a: !a.assertion && lib.hasInfix "publisher, lock and manifest" a.message) drift.assertions;
+  assert lib.any (a: !a.assertion && lib.hasInfix "explicit pinned snapshot" a.message) missingManifest.assertions;
   assert !(builtins.tryEval (ggufVision []).gguf).success;
   assert !(builtins.tryEval (ggufVision [(projector // {sha256 = builtins.hashString "sha256" "other";})]).gguf).success;
   assert (builtins.head (ggufVision [projector]).gguf.extraFiles).sha256 == projectorDigest;

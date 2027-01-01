@@ -8,9 +8,7 @@
   cfg = config.services.infernix.node;
   defaultStateDir = "/run/infernix-node";
   vllmUnit = "infernix-vllm-local.service";
-  vllm = config.services.infernix.vllmLocal or {};
-  vllmEnabled = vllm.enable or false;
-  llama = config.services.infernix.llama-swap or {};
+  vllmEnabled = config.services.infernix.vllmLocal.enable or false;
   enabledUnits = lib.filter (unit: vllmEnabled || unit != vllmUnit);
   managedUnits =
     enabledUnits cfg.units
@@ -330,22 +328,6 @@ in {
 
   config = mkIf cfg.enable {
     environment.systemPackages = [cfg.nodectlPackage];
-
-    # Keep the existing per-model gates file and use the supervisor's served
-    # IDs rather than assuming that they equal the Nix attribute names.
-    systemd.services.llama-swap-observe-proxy = mkIf (vllmEnabled && (llama.enable or false) && (llama.observeProxy.enable or false)) {
-      environment.INFERNIX_VLLM_ROUTES = let
-        host =
-          if lib.hasInfix ":" vllm.listenAddress
-          then "[${vllm.listenAddress}]"
-          else vllm.listenAddress;
-      in
-        builtins.toJSON {
-          vllmUpstream = "http://${host}:${toString vllm.port}";
-          vllmModels = builtins.listToAttrs (map (model: lib.nameValuePair model.id model.aliases) (builtins.attrValues vllm.models));
-          inherit (vllm) gpuLockPath;
-        };
-    };
 
     systemd.services.infernix-node = {
       description = "Infernix backend node health endpoint";

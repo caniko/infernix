@@ -188,7 +188,7 @@
             _module.args.infernixVisualRubric = visual-rubric;
           };
           default = {pkgs, ...}: {
-            imports = [./modules/nixos];
+            imports = [./modules/nixos self.nixosModules.vllm-local];
             # Thread the locked nixos-unstable nixpkgs flake into the module tree
             # so ollama / llama-cpp / llama-swap can re-instantiate it with the
             # consumer's own system + config (GPU flags, allowUnfree, etc.).
@@ -200,6 +200,7 @@
           };
 
           pink-raven-workload = ./modules/nixos/pink-raven-workload.nix;
+          vllm-local = ./modules/nixos/vllm-local.nix;
         };
 
         homeModules = {
@@ -1340,6 +1341,26 @@
                 inherit pkgs nixpkgs;
                 nixosModule = self.nixosModules.default;
               };
+
+              local-inference = pkgs.runCommand "infernix-local-inference-check" {nativeBuildInputs = [pkgs.python3];} ''
+                cd ${nixpkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = nixpkgs.lib.fileset.unions [
+                    ./packages/model-fetch/model-fetch.py
+                    ./packages/model-fetch/test_model_fetch.py
+                    ./lib/model-lock.py
+                    ./lib/infernix-vllm-supervisor.py
+                    ./lib/test_infernix_vllm_supervisor.py
+                    ./lib/llama-swap-observe-proxy.py
+                    ./lib/test_llama_swap_observe_proxy.py
+                  ];
+                }}
+                # The sandbox root can belong to an unmapped UID. Run the fetch
+                # tests with the root ownership seen by the oneshot publisher.
+                ${pkgs.fakeroot}/bin/fakeroot -- python3 -B -m unittest -q packages/model-fetch/test_model_fetch.py
+                python3 -B -m unittest -q lib/test_infernix_vllm_supervisor.py lib/test_llama_swap_observe_proxy.py
+                touch "$out"
+              '';
 
               runtime-modules = import ./tests/runtime-modules.nix {
                 inherit pkgs nixpkgs self;

@@ -179,9 +179,14 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             (LLAMA, CHAT), (LLAMA, "unload"), (VLLM, CHAT + "?a=1"), (VLLM, "unload"), (LLAMA, CHAT),
         ])
 
+    async def test_vllm_grammar_is_moved_by_key_presence(self):
+        for value in (None, "", 42):
+            raw = json.dumps({"model": "vision", "grammar": value}).encode()
+            self.assertEqual((await self.request("POST", CHAT, raw))[0], 200)
+            self.assertEqual(json.loads(self.vllm.body), {"model": "vision", "structured_outputs": {"grammar": value}})
+
     async def test_alias_and_existing_structured_outputs_are_untouched(self):
-        for path, extra in [(CHAT, {"structured_outputs": None}), (CHAT, {"grammar": 42}),
-                            ("/v1/completions", {}), ("/v1/embeddings", {})]:
+        for path, extra in [(CHAT, {"structured_outputs": None}), ("/v1/completions", {}), ("/v1/embeddings", {})]:
             raw = json.dumps({"model": "vision", "grammar": GRAMMAR, **extra}).encode()
             self.assertEqual((await self.request("POST", path, raw))[0], 200)
             self.assertEqual(self.vllm.body, raw)

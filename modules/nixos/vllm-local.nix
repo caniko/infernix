@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -9,6 +10,8 @@
   contract = localArbitrationContract;
   cfg = config.services.infernix.vllmLocal;
   gpu = config.services.infernix.gpu or {};
+  llama = config.services.infernix.llama-swap or {};
+  paired = llama.enable or false;
   gpuLib = import ../../lib/gpu.nix {inherit lib;};
   gpuGate = import ../../lib/gpu-gate.nix {inherit lib pkgs;};
   device = config.services.infernix.gpuGate.device or config.networking.hostName;
@@ -76,8 +79,8 @@
     && !lib.any (part: part == "." || part == "..") (lib.splitString "/" path);
 
   # Reuse the producer's pins and lock when the host declares a matching job.
-  jobs = builtins.filter (job: job.kind == "hf-snapshot")
-    (builtins.attrValues (config.services.infernix.modelFetch.jobs or {}));
+  fetchJobs = builtins.attrValues (config.services.infernix.modelFetch.jobs or {});
+  jobs = builtins.filter (job: job.kind == "hf-snapshot") fetchJobs;
   jobsByDir = builtins.groupBy (job: "${toString job.destDir}/${job.modelId}/${job.rev}") jobs;
   renderModel = model: let
     matches = jobsByDir.${model.snapshotDir} or [];
@@ -121,7 +124,7 @@ in {
     };
     gpuLockPath = mkOption {
       type = types.str;
-      default = gpuGate.lockPath device;
+      default = config.services.infernix.gpuGate.lockPath or (gpuGate.lockPath device);
       defaultText = lib.literalExpression "config.services.infernix.gpuGate.lockPath";
       description = "Persistent shared device gate inode.";
     };
@@ -202,20 +205,56 @@ in {
         assertion = cfg.port != cfg.childPort;
         message = "vllmLocal port and childPort must differ.";
       }
+      {
+        assertion =
+          !paired
+          || (llama.observeProxy.enable && config.services.infernix.gpuGate.enable
+            && cfg.gpuLockPath == config.services.infernix.gpuGate.lockPath);
+        message = "Running llama-swap with vllmLocal requires the observe proxy and one shared GPU gate.";
+      }
+      {
+        assertion = !paired || lib.allUnique [llama.port llama.observeProxy.upstreamPort cfg.port cfg.childPort];
+        message = "The public proxy, llama-swap, vllmLocal and its child need distinct ports.";
+      }
+      {
+        assertion = !paired || lib.all (name: !(builtins.elem name names))
+          (lib.concatLists (lib.mapAttrsToList (id: model: [id] ++ model.aliases) llama.models));
+        message = "llama-swap and vllmLocal cannot share served IDs or aliases.";
+      }
     ];
     users.groups.${defaultUser} = lib.mkIf (cfg.group == defaultUser) {};
     users.users.${defaultUser} = lib.mkIf (cfg.user == defaultUser) {
       isSystemUser = true;
       inherit (cfg) group;
     };
-    systemd.tmpfiles.rules = [
-      (modelLock.anchor cfg.modelLockPath)
-      (
-        if cfg.gpuLockPath == gpuGate.lockPath device
-        then gpuGate.tmpfilesRule device
-        else "f ${cfg.gpuLockPath} 0660 root render -"
-      )
-    ];
+    systemd.tmpfiles.rules =
+      lib.optional (!lib.any (job: job.lockPath == cfg.modelLockPath) fetchJobs) (modelLock.anchor cfg.modelLockPath)
+      ++ [
+        (
+          if cfg.gpuLockPath == gpuGate.lockPath device
+          then gpuGate.tmpfilesRule device
+          else "f ${cfg.gpuLockPath} 0660 root render -"
+        )
+      ];
+
+    # Pairing must work even when this host does not run the fleet node agent.
+    services.infernix = lib.optionalAttrs (options.services.infernix ? llama-swap) (lib.mkIf paired {
+      llama-swap.observeProxy.enable = lib.mkDefault true;
+      gpuGate.enable = lib.mkDefault true;
+    });
+    systemd.services.llama-swap-observe-proxy = lib.mkIf paired {
+      environment.INFERNIX_VLLM_ROUTES = let
+        host =
+          if lib.hasInfix ":" cfg.listenAddress
+          then "[${cfg.listenAddress}]"
+          else cfg.listenAddress;
+      in
+        builtins.toJSON {
+          vllmUpstream = "http://${host}:${toString cfg.port}";
+          vllmModels = builtins.listToAttrs (map (model: lib.nameValuePair model.id model.aliases) models);
+          inherit (cfg) gpuLockPath;
+        };
+    };
     systemd.services.infernix-vllm-local = {
       description = "Infernix local vLLM supervisor";
       wantedBy = ["multi-user.target"];

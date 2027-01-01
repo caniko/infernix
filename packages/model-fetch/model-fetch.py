@@ -177,12 +177,14 @@ def snapshot_manifest(job):
         if not isinstance(entry, dict) or entry.keys() != {"file", "sizeBytes", "sha256"}:
             fail("expected exactly file, sizeBytes and sha256")
         name = entry["file"]
-        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", name)
-                or ".." in name or "." in name.split("/") or name.split("/")[0] in (MARKER, ".cache")
-                or name.lower().endswith(".gguf") or name in names):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", name):
+            fail(f"invalid snapshot path: {name}")
+        parts = name.split("/")
+        reserved = ".." in name or "." in parts or parts[0] in (MARKER, ".cache")
+        if reserved or name.lower().endswith(".gguf") or name in names:
             fail(f"invalid or duplicate snapshot path: {name}")
-        if (type(entry["sizeBytes"]) is not int or entry["sizeBytes"] <= 0
-                or not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+        size, digest = entry["sizeBytes"], entry["sha256"]
+        if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             fail(f"invalid size or sha256 for {name}")
         names.add(name)
     if any(str(parent) in names for name in names for parent in Path(name).parents):
@@ -232,8 +234,9 @@ def snapshot_tree(root):
             if stat.S_ISDIR(info.st_mode):
                 dirs.add(name)
                 pending.append(path)
-            elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                  and info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022):
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    fail(f"unsafe snapshot permissions: {path}")
                 files.add(name)
             else:
                 fail(f"symlink or unsafe snapshot entry: {path}")
@@ -260,9 +263,10 @@ def snapshot_error(root, manifest, installed):
     expected = {entry["file"] for entry in pins}
     if installed:
         marker = read_snapshot_json(root / MARKER) if MARKER in files else None
-        if (marker != manifest or type(marker["schemaVersion"]) is not int
-                or any(type(pin["sizeBytes"]) is not int for pin in marker["files"])):
+        if marker != manifest or type(marker["schemaVersion"]) is not int:
             return "missing or mismatched completion marker"
+        if any(type(pin["sizeBytes"]) is not int for pin in marker["files"]):
+            return "invalid completion marker file size"
         files.remove(MARKER)
     elif ".cache" in dirs:
         # local_dir creates Hub bookkeeping, not repository files. Allow
@@ -292,8 +296,9 @@ def snapshot_error(root, manifest, installed):
         index = read_snapshot_json(root / INDEX)
         mapping = index.get("weight_map") if isinstance(index, dict) else None
         shards = {name for name in expected if name.endswith(".safetensors")}
-        if (not isinstance(mapping, dict) or not all(isinstance(v, str) for v in mapping.values())
-                or set(mapping.values()) != shards):
+        if not isinstance(mapping, dict) or not all(isinstance(v, str) for v in mapping.values()):
+            return "invalid Safetensors index weight map"
+        if set(mapping.values()) != shards:
             return "Safetensors index does not match pinned shards"
     if not installed:
         for directory in sorted(dirs, reverse=True):

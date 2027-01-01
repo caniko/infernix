@@ -723,7 +723,7 @@ class LocalArbiter:
         if (
             canonical in self.gates.vllm_models
             and endpoint == "/v1/chat/completions"
-            and isinstance(payload.get("grammar"), str)
+            and "grammar" in payload
             and "structured_outputs" not in payload
         ):
             payload["structured_outputs"] = {"grammar": payload.pop("grammar")}

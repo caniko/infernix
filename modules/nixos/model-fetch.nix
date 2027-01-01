@@ -15,7 +15,10 @@
   inherit (lib) mkOption types;
   modelFetch = pkgs.callPackage ../../packages/model-fetch {};
   modelLock = import ../../lib/model-lock.nix {inherit lib pkgs;};
-  jobType = types.submodule ({config, ...}: {
+  inherit (import ../../lib/vllm-contract.nix) hfSnapshotContract isHfSnapshotFile;
+  jobType = types.submodule ({config, ...}: let
+    snapshot = config.kind == "hf-snapshot";
+  in {
     options = {
       description = mkOption {
         type = types.str;
@@ -25,16 +28,31 @@
         type = types.str;
         description = "Hugging Face repository holding the snapshot.";
       };
+      modelId = mkOption {
+        type = types.nullOr (types.strMatching "[A-Za-z0-9_-][A-Za-z0-9._-]*");
+        default = null;
+        description = "Single directory component identifying an hf-snapshot model.";
+      };
       rev = mkOption {
         type = types.str;
+        apply = rev:
+          if snapshot && builtins.match "[0-9a-f]{40}" rev == null
+          then throw "hf-snapshot requires a pinned lowercase 40-hex rev"
+          else rev;
         description = "Pinned commit SHA of the snapshot.";
       };
       files = mkOption {
         type = types.listOf (types.submodule {
           options = {
             name = mkOption {
-              type = types.str;
-              description = "Repo-relative file path.";
+              type = types.nullOr types.str;
+              default = null;
+              description = "Repo-relative file path for per-file jobs.";
+            };
+            file = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Repo-relative file path for hf-snapshot.";
             };
             sizeBytes = mkOption {
               type = types.nullOr types.ints.positive;
@@ -49,7 +67,21 @@
           };
         });
         default = [];
-        description = "Exact files to fetch and verify. Empty fetches the whole revision and enumerates what landed (diagnostic profiles only).";
+        apply = files:
+          if snapshot
+          then
+            if
+              config.modelId
+              == null
+              || files == []
+              || !builtins.all (f: f.name == null && isHfSnapshotFile f) files
+              || !lib.allUnique (map (f: f.file) files)
+            then throw "hf-snapshot requires modelId and unique { file, sizeBytes, sha256 } pins"
+            else map (f: {inherit (f) file sizeBytes sha256;}) files
+          else if builtins.all (f: f.name != null && f.file == null) files
+          then map (f: {inherit (f) name sizeBytes sha256;}) files
+          else throw "Per-file model jobs require name, not file";
+        description = "Exact files to fetch. Only per-file jobs allow an empty list for whole-revision diagnostics.";
       };
       totalBytes = mkOption {
         type = types.nullOr types.ints.positive;
@@ -57,8 +89,8 @@
         description = "Declared payload size for space budgeting and ±10% landed-total sanity. Null budgets from the sum of declared file sizes.";
       };
       kind = mkOption {
-        type = types.enum ["gguf-file" "comfyui-model-file"];
-        description = "Publish layout: per-file move into a shared directory. `comfyui-model-file` keeps each file's repo-relative ComfyUI model folder (clip_vision/, vae/, ...).";
+        type = types.enum ["gguf-file" "comfyui-model-file" "hf-snapshot"];
+        description = "Publish individual files (preserving repo-relative folders) or a complete pinned Safetensors snapshot.";
       };
       stagingDir = mkOption {
         type = types.nullOr types.path;
@@ -67,12 +99,19 @@
       };
       destDir = mkOption {
         type = types.path;
-        description = "Shared destination directory for GGUF files.";
+        description = "Shared destination directory. Snapshots install under <destDir>/<modelId>/<rev>.";
       };
       manifestName = mkOption {
         type = types.str;
-        default = "ready.json";
-        description = "Manifest filename inside the destination.";
+        default =
+          if snapshot
+          then hfSnapshotContract.manifestName
+          else "ready.json";
+        apply = name:
+          if snapshot && name != hfSnapshotContract.manifestName
+          then throw "hf-snapshot requires COMPLETE.json"
+          else name;
+        description = "Manifest filename inside the destination or revision directory.";
       };
       lockPath = mkOption {
         type = types.str;
@@ -88,6 +127,7 @@
   });
   cfg = config.services.infernix.modelFetch;
   jobJson = name: job: let
+    snapshot = job.kind == "hf-snapshot";
     staging =
       if job.stagingDir != null
       then toString job.stagingDir
@@ -95,13 +135,20 @@
   in
     pkgs.writeText "model-fetch-${name}.json" (builtins.toJSON ({
         inherit (job) repo rev kind reserveBytes;
-        files = map (f: {inherit (f) name sizeBytes;} // lib.optionalAttrs (f.sha256 != null) {inherit (f) sha256;}) job.files;
+        files =
+          if snapshot
+          then job.files
+          else map (f: {inherit (f) name sizeBytes;} // lib.optionalAttrs (f.sha256 != null) {inherit (f) sha256;}) job.files;
         stagingDir = staging;
       }
-      // lib.optionalAttrs (job.totalBytes != null) {inherit (job) totalBytes;}
+      // lib.optionalAttrs snapshot {inherit (job) modelId;}
+      // lib.optionalAttrs (!snapshot && job.totalBytes != null) {inherit (job) totalBytes;}
       // {
         publish = {
-          type = "file-move";
+          type =
+            if snapshot
+            then "hf-snapshot"
+            else "file-move";
           destDir = toString job.destDir;
           inherit (job) manifestName;
         };
@@ -115,22 +162,23 @@ in {
 
   config = {
     systemd.tmpfiles.rules = lib.unique (lib.mapAttrsToList (_: job: modelLock.anchor job.lockPath) cfg.jobs);
-    systemd.services = lib.mapAttrs' (name: job:
-      lib.nameValuePair "model-fetch-${name}" {
-        description = "Fetch pinned model snapshot (${job.description})";
-        after = ["network-online.target"];
-        wants = ["network-online.target"];
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = lib.escapeShellArgs (modelLock.command false job.lockPath ++ ["${modelFetch}/bin/model-fetch" "${jobJson name job}"]);
-          # Multi-GB downloads: no start timeout (failure modes are the
-          # script's own loud errors, not the watchdog).
-          TimeoutStartSec = "infinity";
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          UMask = "0022";
-        };
-      })
-    cfg.jobs;
+    systemd.services =
+      lib.mapAttrs' (name: job:
+        lib.nameValuePair "model-fetch-${name}" {
+          description = "Fetch pinned model snapshot (${job.description})";
+          after = ["network-online.target"];
+          wants = ["network-online.target"];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = lib.escapeShellArgs (modelLock.command false job.lockPath ++ ["${modelFetch}/bin/model-fetch" "${jobJson name job}"]);
+            # Multi-GB downloads: no start timeout (failure modes are the
+            # script's own loud errors, not the watchdog).
+            TimeoutStartSec = "infinity";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            UMask = "0022";
+          };
+        })
+      cfg.jobs;
   };
 }

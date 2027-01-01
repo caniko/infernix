@@ -212,6 +212,25 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.used.write_text("0")
         self.assertEqual((await self.chat("camera"))[2], {"served": VLLM})
 
+    async def test_ungated_llama_alias_joins_ready_stream(self):
+        routes = json.dumps({
+            "vllmUpstream": self.config["vllmUpstream"], "vllmModels": {VLLM: ["vision"]},
+            "llamaModels": {LLAMA: ["atlas"]}, "gpuLockPath": str(self.lock),
+        })
+        self.config = {}
+        await self.start_proxy(routes)
+        async with asyncio.timeout(5):
+            body = json.dumps({"model": "atlas", "stream": True}).encode()
+            stream, _ = await self.connect("POST", CHAT, body)
+            self.addCleanup(self.llama.finish_stream.set)
+            await stream.readuntil(b"one\n\n")
+            for selector in ("atlas", LLAMA):
+                self.assertEqual((await self.chat(selector))[2], {"served": LLAMA})
+            self.assert_denied(await self.chat("vision"))
+            self.assertEqual(self.events, [(LLAMA, CHAT)] * 3)
+            self.llama.finish_stream.set()
+            self.assertIn(b"[DONE]", await stream.read())
+
     async def test_gamemode_and_exclusive_gpu_lock_block_both_even_on_hit(self):
         for backend in (self.llama, self.vllm):
             backend.active = backend.model

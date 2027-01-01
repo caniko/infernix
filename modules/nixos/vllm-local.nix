@@ -267,6 +267,7 @@ in {
         builtins.toJSON {
           vllmUpstream = "http://${host}:${toString cfg.port}";
           vllmModels = builtins.listToAttrs (map (model: lib.nameValuePair model.id model.aliases) models);
+          llamaModels = lib.mapAttrs (_: model: model.aliases) llama.models;
           inherit (cfg) gpuLockPath;
         };
     };

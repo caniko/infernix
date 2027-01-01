@@ -195,6 +195,7 @@
         inherit host extraFiles;
         repo = "example/vision";
         file = "vision.gguf";
+        aliases = ["photo"];
         ctxSize = 2048;
         pinnedProjectorSha256 = projectorDigest;
         extraArgs = ["--mmproj {modelsDir}/mmproj.gguf"];
@@ -454,6 +455,7 @@ in
       assert gates.canonical("vl") == model["id"]
       assert gates.by_model[model["id"]]["min_free_vram_mib"] == 4096
       assert gates.canonical("lite") == "text" and gates.by_model["lite"]["min_free_vram_mib"] == 2048
+      assert gates.canonical("photo") == "gguf"
       assert routes["vllmUpstream"] == f"http://{local['listenAddress']}:{local['port']}" == "http://127.0.0.1:18014"
       assert routes["gpuLockPath"] == local["gpuLockPath"] == "${gpuLock}"
       assert local["modelLockPath"] == "${modelLock}"

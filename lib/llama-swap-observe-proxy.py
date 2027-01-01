@@ -372,8 +372,11 @@ class ModelGateTable:
                     self.by_model[alias] = entry
         if self.vllm:
             profiles = raw["vllmModels"]
-            if isinstance(profiles, dict):
-                for name, aliases in profiles.items():
+            # Route identity is independent of optional per-model admission policy.
+            for catalog in (raw.get("llamaModels", {}), profiles):
+                if not isinstance(catalog, dict):
+                    continue
+                for name, aliases in catalog.items():
                     gate = self.by_model.setdefault(name, {"canonical_model": name})
                     for alias in aliases:
                         self.by_model[alias] = gate
@@ -1217,7 +1220,7 @@ def main() -> int:
     parser.add_argument("--max-bytes", type=int, default=134217728)
     parser.add_argument(
         "--gates-config", default=None,
-        help="JSON model gates; add vllmUpstream, vllmModels, gpuLockPath and optional holdPaths for dual mode",
+        help="JSON model gates; dual mode uses vllmUpstream, vllmModels, gpuLockPath and optional llamaModels and holdPaths",
     )
     args = parser.parse_args()
     asyncio.run(run_proxy(args))

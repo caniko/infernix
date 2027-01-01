@@ -70,6 +70,23 @@ def check_snapshot(model):
         raise Failure("model_not_provisioned") from error
 
 
+def _adopted_children():
+    try:
+        children = Path("/proc/thread-self/children").read_text()
+    except (FileNotFoundError, PermissionError):
+        # Kernels without CONFIG_PROC_CHILDREN still support waitid. Only
+        # signal our own live children; leave reaping to Worker.reaped().
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if entry.name.isdecimal():
+                    pid = int(entry.name)
+                    with suppress(ChildProcessError):
+                        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                            yield pid
+    else:
+        yield from map(int, children.split())
+
+
 class Worker:
     def __init__(self, config, model):
         self.model = model
@@ -139,9 +156,9 @@ class Worker:
         else:
             # setsid() workers escape killpg but are reparented to this thread.
             # No other subprocess runs here. Unreaped PIDs cannot be recycled.
-            for pid in Path("/proc/thread-self/children").read_text().split():
+            for pid in _adopted_children():
                 with suppress(ProcessLookupError):
-                    os.kill(int(pid), sig)
+                    os.kill(pid, sig)
 
     def reaped(self):
         if self.process.poll() is not None:
@@ -305,7 +322,9 @@ class Supervisor:
         timeout = None
         while not self.closing or self.worker:
             try:
-                self.handle(*self.events.get(timeout=timeout))
+                # SIGTERM can interrupt an HTTP thread instead of waking this
+                # one. Bound the idle wait so Python runs the signal handler.
+                self.handle(*self.events.get(timeout=1 if timeout is None else timeout))
             except queue.Empty:
                 pass
             timeout = self.advance()

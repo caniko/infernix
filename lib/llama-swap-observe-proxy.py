@@ -1,4 +1,4 @@
-"""Passive HTTP/SSE reverse proxy for llama-swap Stage 1a observation.
+"""HTTP/SSE observation, admission and optional local vLLM arbitration.
 
 Sits on the public llama-swap port in front of an internal loopback llama-swap
 upstream, capturing BOTH direct `:8013` and load-balancer inference traffic
@@ -25,6 +25,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 INFERENCE_PATHS = (
     "/v1/chat/completions",
@@ -38,6 +39,10 @@ INFERENCE_PATHS = (
 )
 
 CLOCK_BOOTTIME = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+BODY_LIMIT = 32 * 1024 * 1024
+SWITCH_TIMEOUT = 15
+URGENT_TIMEOUT = 5
+STARTUP_TIMEOUT = 240
 
 
 def read_boot_id() -> str | None:
@@ -337,13 +342,22 @@ def probe_gpu_lock_available(lock_path: str) -> bool:
 
 
 class ModelGateTable:
-    def __init__(self, config_path: Path | None) -> None:
+    def __init__(self, config_path: Path | None, routes: str | None = None) -> None:
         self.by_model: dict[str, dict] = {}
-        if config_path is None:
-            return
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        self.vllm: tuple[str, int] | None = None
+        raw = json.loads(routes) if routes else {}
+        if config_path is not None:
+            raw.update(json.loads(config_path.read_text(encoding="utf-8")))
+        if raw.get("vllmUpstream"):
+            url = urlsplit(raw["vllmUpstream"])
+            if url.scheme != "http" or not url.hostname or url.path not in ("", "/") or url.query or url.fragment:
+                raise ValueError("vllmUpstream must be an HTTP origin")
+            self.vllm = (url.hostname, url.port or 80)
+            self.hold_paths = raw.get("holdPaths", ["/run/infernix-node/holds/gamemode"])
         models = raw.get("models", {})
         if not isinstance(models, dict):
+            if self.vllm:
+                raise ValueError("models must be an object")
             return
         for name, spec in models.items():
             if not isinstance(spec, dict):
@@ -356,6 +370,24 @@ class ModelGateTable:
             for alias in spec.get("aliases", []) or []:
                 if isinstance(alias, str) and alias:
                     self.by_model[alias] = entry
+        if self.vllm:
+            profiles = raw["vllmModels"]
+            if isinstance(profiles, dict):
+                for name, aliases in profiles.items():
+                    gate = self.by_model.setdefault(name, {"canonical_model": name})
+                    for alias in aliases:
+                        self.by_model[alias] = gate
+            self.vllm_models = {self.canonical(name) for name in profiles}
+            # One physical GPU, including requests without a per-model VRAM gate.
+            paths = {spec.get("gpu_lock_path") for spec in self.by_model.values()}
+            paths.add(raw.get("gpuLockPath"))
+            paths.discard(None)
+            if len(paths) != 1:
+                raise ValueError("dual backends require one shared gpuLockPath")
+            self.gpu_lock_path = paths.pop()
+
+    def canonical(self, model: str) -> str:
+        return self.by_model.get(model, {}).get("canonical_model", model)
 
     @property
     def enabled(self) -> bool:
@@ -384,35 +416,34 @@ class ModelGateTable:
         if isinstance(gpu_lock_path, str) and gpu_lock_path:
             if not probe_gpu_lock_available(gpu_lock_path):
                 return f"gpu lock held exclusively ({os.path.basename(gpu_lock_path)})"
+        return self.check_vram(gate)
 
-        # 4. Live VRAM check for cold loads (counting sibling llama-server
-        #    processes as evictable when configured).
+    def check_vram(self, gate: dict, *, vllm: bool = False) -> str | None:
+        # Only llama-swap can evict sibling llama-server processes.
         min_free_mib = gate.get("min_free_vram_mib")
         pci_addr = gate.get("drm_pci_address")
         drm_sysfs_dir = gate.get("drm_sysfs_dir")
-        if isinstance(min_free_mib, int) and min_free_mib > 0:
-            dev_dir = (
-                Path(drm_sysfs_dir)
-                if isinstance(drm_sysfs_dir, str) and drm_sysfs_dir
-                else (find_drm_device_dir(pci_addr) if isinstance(pci_addr, str) and pci_addr else None)
+        if not isinstance(min_free_mib, int) or min_free_mib <= 0:
+            return None
+        dev_dir = (
+            Path(drm_sysfs_dir)
+            if isinstance(drm_sysfs_dir, str) and drm_sysfs_dir
+            else (find_drm_device_dir(pci_addr) if isinstance(pci_addr, str) and pci_addr else None)
+        )
+        vram = read_drm_vram_bytes(dev_dir) if dev_dir is not None else None
+        if vram is None or (self.vllm and min(vram) < 0):
+            return "cannot verify free VRAM" if self.vllm else None
+        total_bytes, used_bytes = vram
+        evictable = 0
+        if not vllm and isinstance(pci_addr, str) and pci_addr and not drm_sysfs_dir:
+            evictable = read_evictable_vram_bytes(pci_addr, gate.get("evictable_process_names", []) or [])
+        non_evictable_used = max(0, used_bytes - evictable)
+        effective_free_mib = max(0, total_bytes - non_evictable_used) // (1024 * 1024)
+        if effective_free_mib < min_free_mib:
+            return (
+                f"insufficient VRAM ({effective_free_mib} MiB effective free "
+                f"< {min_free_mib} MiB required)"
             )
-            if dev_dir is not None:
-                vram = read_drm_vram_bytes(dev_dir)
-                if vram is not None:
-                    total_bytes, used_bytes = vram
-                    evictable = 0
-                    if isinstance(pci_addr, str) and pci_addr and not drm_sysfs_dir:
-                        evictable = read_evictable_vram_bytes(
-                            pci_addr,
-                            gate.get("evictable_process_names", []) or [],
-                        )
-                    non_evictable_used = max(0, used_bytes - evictable)
-                    effective_free_mib = max(0, total_bytes - non_evictable_used) // (1024 * 1024)
-                    if effective_free_mib < min_free_mib:
-                        return (
-                            f"insufficient VRAM ({effective_free_mib} MiB effective free "
-                            f"< {min_free_mib} MiB required)"
-                        )
         return None
 
 
@@ -430,12 +461,12 @@ def extract_model_from_json_body(body: bytes) -> str | None:
     return None
 
 
-def build_gate_denied_response(reason: str) -> bytes:
+def build_gate_denied_response(reason: str, *, dual: bool = False) -> bytes:
     payload = json.dumps(
         {
             "error": {
                 "message": f"GPU unavailable: {reason}",
-                "type": "server_error",
+                "type": "gpu_unavailable" if dual else "server_error",
                 "code": "gpu_unavailable",
             }
         },
@@ -516,6 +547,243 @@ async def read_full_request_body(
     return raw_bytes, raw_bytes
 
 
+class AdmissionDenied(Exception):
+    pass
+
+
+class BodyTooLarge(ValueError):
+    pass
+
+
+async def read_entity(reader: asyncio.StreamReader, headers: dict[str, str]) -> bytes | bytearray:
+    """Dual mode buffers one decoded entity, not a second copy of the chunk framing."""
+    if "transfer-encoding" not in headers:
+        size = int(headers.get("content-length", "0"))
+        if size > BODY_LIMIT:
+            raise BodyTooLarge
+        return await reader.readexactly(size)
+    if headers["transfer-encoding"].lower() != "chunked" or "content-length" in headers:
+        raise ValueError("ambiguous request framing")
+    body = bytearray()
+    while True:
+        size = int((await reader.readuntil(b"\r\n")).split(b";", 1)[0], 16)
+        if not size:
+            while await reader.readuntil(b"\r\n") != b"\r\n":
+                pass
+            return body
+        if len(body) + size > BODY_LIMIT:
+            raise BodyTooLarge
+        body.extend(await reader.readexactly(size))
+        if await reader.readexactly(2) != b"\r\n":
+            raise ValueError("invalid chunk terminator")
+
+
+def json_response(payload: dict, headers: bytes = b"") -> bytes:
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    return (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+        + headers
+        + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+    )
+
+
+async def control_request(address: tuple[str, int], method: str, path: str) -> dict:
+    """Internal probes/unloads only. The caller owns the whole operation's deadline."""
+    reader, writer = await asyncio.open_connection(*address)
+    try:
+        writer.write(
+            f"{method} {path} HTTP/1.1\r\nHost: {address[0]}:{address[1]}\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        head = await reader.readuntil(b"\r\n\r\n")
+        if parse_status_code(head) != 200:
+            raise ValueError("backend control request failed")
+        _, _, headers = parse_request_head(head)
+        if "content-length" in headers or "transfer-encoding" in headers:
+            body = await read_entity(reader, headers)
+        else:
+            body = await reader.read()
+        if path in ("/unload", "/internal/unload"):
+            return {}  # Both unloads are followed by an independent residency check.
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError("invalid backend response")
+        return payload
+    finally:
+        writer.close()
+
+
+CONTROL_ERRORS = (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)
+
+
+async def watch_disconnect(client: asyncio.StreamReader, upstream: asyncio.StreamWriter) -> None:
+    # The entire request has been consumed. EOF must wake even a silent SSE
+    # read, so the supervisor can see the disconnect and retire its lease.
+    with contextlib.suppress(OSError):
+        if await client.read(1):
+            return
+    upstream.transport.abort()
+
+
+class LocalArbiter:
+    def __init__(self, llama: tuple[str, int], gates: ModelGateTable) -> None:
+        if llama == gates.vllm:
+            raise ValueError("llama-swap and vllmUpstream must be distinct")
+        self.llama = llama
+        self.vllm = gates.vllm
+        self.gates = gates
+        self.mutex = asyncio.Lock()
+        self.reserved_model: str | None = None
+        self.reservations = 0
+        # A lost request or interrupted unload is not proof of worker exit.
+        self.needs_drain: set[tuple[str, int]] = set()
+
+    async def models(self) -> dict:
+        async def fetch(address):
+            try:
+                async with asyncio.timeout(1):
+                    data = (await control_request(address, "GET", "/v1/models")).get("data")
+                    if isinstance(data, list):
+                        return data
+            except CONTROL_ERRORS:
+                pass
+            return None
+
+        lists = await asyncio.gather(fetch(self.llama), fetch(self.vllm))
+        if all(items is None for items in lists):
+            raise OSError("no model catalog available")
+        merged = {}
+        for items in lists:
+            for item in items or []:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    merged.setdefault(item["id"], item)
+        return {"object": "list", "data": list(merged.values())}
+
+    async def resident(self, address: tuple[str, int]) -> dict[str, str]:
+        # Unlike the legacy best-effort /running probe, unknown is never idle.
+        if address == self.vllm:
+            health = await control_request(address, "GET", "/health")
+            state, model = health.get("state"), health.get("active_model")
+            if health.get("status") != "ok" or "active_model" not in health:
+                raise ValueError("invalid supervisor health")
+            if state == "idle" and model is None:
+                return {}
+            if state in ("starting", "ready", "unloading") and isinstance(model, str) and model:
+                return {self.gates.canonical(model): state}
+            raise ValueError("unknown supervisor state")
+        running = (await control_request(address, "GET", "/running")).get("running")
+        if not isinstance(running, list):
+            raise ValueError("invalid llama-swap status")
+        result = {}
+        for item in running:
+            model = item.get("model") if isinstance(item, dict) else item
+            if not isinstance(model, str) or not model:
+                raise ValueError("unknown llama-swap model")
+            state = item.get("state", "ready") if isinstance(item, dict) else "ready"
+            result[self.gates.canonical(model)] = str(state).lower()
+        return result
+
+    async def drain(self, address: tuple[str, int]) -> None:
+        self.needs_drain.add(address)
+        if address == self.vllm:
+            await control_request(address, "POST", "/internal/unload")
+        else:
+            await control_request(address, "GET", "/unload")
+        while await self.resident(address):
+            await asyncio.sleep(0.05)
+        self.needs_drain.discard(address)
+
+    async def unload(self) -> None:
+        try:
+            async with asyncio.timeout(URGENT_TIMEOUT), self.mutex:
+                if self.reservations:
+                    raise AdmissionDenied("inference in progress")
+                results = await asyncio.gather(
+                    self.drain(self.llama), self.drain(self.vllm), return_exceptions=True
+                )
+                if any(isinstance(result, BaseException) for result in results):
+                    raise AdmissionDenied("could not confirm both engines idle")
+        except TimeoutError:
+            raise AdmissionDenied("unload deadline expired") from None
+
+    def release(self) -> None:
+        # No await: a completed stream can retire even while a probe is pending.
+        self.reservations -= 1
+        if not self.reservations:
+            self.reserved_model = None
+
+    async def read_inference(self, reader, headers, endpoint) -> tuple[str, bytes | bytearray]:
+        body = await read_entity(reader, headers)
+        payload = json.loads(body)
+        model = payload.get("model") if isinstance(payload, dict) else None
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("missing model")
+        canonical = self.gates.canonical(model.strip())
+        if (
+            canonical in self.gates.vllm_models
+            and endpoint == "/v1/chat/completions"
+            and isinstance(payload.get("grammar"), str)
+            and "structured_outputs" not in payload
+        ):
+            payload["structured_outputs"] = {"grammar": payload.pop("grammar")}
+            del body
+            body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+        return canonical, body
+
+    def check_holds(self, model: str) -> None:
+        gate = self.gates.by_model.get(model, {})
+        for path in (*self.gates.hold_paths, *gate.get("hold_paths", [])):
+            try:
+                os.stat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise AdmissionDenied("cannot verify holds") from None
+            raise AdmissionDenied(f"hold active ({os.path.basename(path)})")
+
+    async def reserve(self, canonical: str, lease: contextlib.ExitStack) -> tuple[tuple[str, int], bool]:
+        gate = self.gates.by_model.get(canonical, {})
+        vllm = canonical in self.gates.vllm_models
+        target, peer = (self.vllm, self.llama) if vllm else (self.llama, self.vllm)
+
+        try:
+            async with asyncio.timeout(SWITCH_TIMEOUT), self.mutex:
+                self.check_holds(canonical)
+                try:
+                    lock = lease.enter_context(open(self.gates.gpu_lock_path, "rb"))
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    raise AdmissionDenied("gpu lock unavailable") from None
+
+                if self.reservations and self.reserved_model != canonical:
+                    raise AdmissionDenied("another model is reserved")
+                if peer in self.needs_drain or await self.resident(peer):
+                    if self.reservations:
+                        raise AdmissionDenied("conflicting engine residency")
+                    await self.drain(peer)
+                active = await self.resident(target)
+                hit = active.get(canonical) == "ready"
+                if self.reservations and (not hit or target in self.needs_drain):
+                    raise AdmissionDenied("model startup or cleanup in progress")
+                if target in self.needs_drain or (vllm and active and not hit):
+                    await self.drain(target)
+                    hit = False
+                if not hit and gate.get("min_free_vram_mib"):
+                    reason = await asyncio.to_thread(self.gates.check_vram, gate, vllm=vllm)
+                    if reason:
+                        raise AdmissionDenied(reason)
+                self.check_holds(canonical)
+                # The reservation fences cold startup and the entire response, not
+                # just dispatch. Only confirmed hits on this same model may join.
+                self.reserved_model = canonical
+                self.reservations += 1
+                lease.callback(self.release)
+                return target, hit
+        except CONTROL_ERRORS:
+            raise AdmissionDenied("could not verify GPU admission or peer exit") from None
+
+
 class ObserveProxy:
     def __init__(
         self,
@@ -540,6 +808,7 @@ class ObserveProxy:
         self.retention_days = retention_days
         self.max_bytes = max_bytes
         self.gates = gates or ModelGateTable(None)
+        self.arbiter = LocalArbiter((upstream_host, upstream_port), self.gates) if self.gates.vllm else None
         self.boot_id = read_boot_id()
         self.in_flight = 0
         self.total_observed = 0
@@ -573,7 +842,14 @@ class ObserveProxy:
     async def handle_client(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
-        raw_head = await read_http_head(client_reader)
+        try:
+            raw_head = (
+                await client_reader.readuntil(b"\r\n\r\n")
+                if self.arbiter else await read_http_head(client_reader)
+            )
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            client_writer.close()
+            return
         if not raw_head:
             client_writer.close()
             return
@@ -588,6 +864,8 @@ class ObserveProxy:
 
         method, path, headers = parse_request_head(head_part)
         observe = method.upper() == "POST" and is_inference_path(path)
+        endpoint = path.split("?", 1)[0]
+        dual_request = self.arbiter is not None and observe
 
         request_id = uuid.uuid4().hex
         route = classify_route(headers, self.listen_port)
@@ -602,9 +880,12 @@ class ObserveProxy:
                 continue
             if line.lower().startswith("connection:"):
                 continue
+            if dual_request and line.partition(":")[0].lower() in (
+                "content-length", "transfer-encoding", "trailer", "expect", "x-infernix-require-resident"
+            ):
+                continue
             filtered.append(line)
         filtered.append("Connection: close")
-        forwarded_head = ("\r\n".join(filtered) + "\r\n\r\n").encode("latin-1")
 
         if observe:
             self.in_flight += 1
@@ -618,10 +899,49 @@ class ObserveProxy:
         max_inter_token_gap_ms = 0
         is_sse = False
         gate_denied_reason: str | None = None
-        buffered_wire_body: bytes | None = None
+        buffered_wire_body: bytes | bytearray | None = None
+        target = (self.upstream_host, self.upstream_port)
+        lease = contextlib.ExitStack() if dual_request else None
+        pending = False
 
         try:
-            if observe and self.gates.enabled:
+            if self.arbiter and method == "GET" and endpoint == "/v1/models":
+                client_writer.write(json_response(await self.arbiter.models()))
+                await client_writer.drain()
+                return
+            if self.arbiter and method in ("GET", "POST") and endpoint == "/unload":
+                await self.arbiter.unload()
+                client_writer.write(json_response({"unloaded": True}, b"X-Infernix-Unloaded: both\r\n"))
+                await client_writer.drain()
+                return
+            if dual_request:
+                if headers.get("expect", "").lower() == "100-continue":
+                    client_writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    await client_writer.drain()
+                try:
+                    model, buffered_wire_body = await self.arbiter.read_inference(client_reader, headers, endpoint)
+                except (ValueError, RecursionError, asyncio.LimitOverrunError) as error:
+                    status_code = 413 if isinstance(error, BodyTooLarge) else 400
+                    message = "413 Payload Too Large" if status_code == 413 else "400 Bad Request"
+                    client_writer.write(
+                        f"HTTP/1.1 {message}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                    )
+                    await client_writer.drain()
+                    return
+                target, hit = await self.arbiter.reserve(model, lease)
+                if target == self.arbiter.vllm and hit:
+                    # A health snapshot isn't a lease. Don't let a TTL race
+                    # turn a warm admission into an unchecked cold launch.
+                    filtered.append("X-Infernix-Require-Resident: true")
+                if target == self.arbiter.vllm and not endpoint.startswith("/v1/"):
+                    mapped = {
+                        "/completion": "/v1/completions",
+                        "/embedding": "/v1/embeddings",
+                        "/rerank": "/v1/rerank",
+                    }[endpoint]
+                    filtered[0] = filtered[0].replace(endpoint, mapped, 1)
+                filtered.append(f"Content-Length: {len(buffered_wire_body)}")
+            elif observe and self.gates.enabled:
                 decoded_body, buffered_wire_body = await read_full_request_body(
                     client_reader, initial_body, headers
                 )
@@ -631,20 +951,29 @@ class ObserveProxy:
                         requested_model, self.upstream_host, self.upstream_port
                     )
                     if gate_denied_reason is not None:
-                        first_headers_ns = boottime_ns()
-                        status_code = 503
-                        client_writer.write(build_gate_denied_response(gate_denied_reason))
-                        await client_writer.drain()
-                        return
+                        raise AdmissionDenied(gate_denied_reason)
 
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                self.upstream_host, self.upstream_port
-            )
+            forwarded_head = ("\r\n".join(filtered) + "\r\n\r\n").encode("latin-1")
+            if dual_request:
+                deadline = asyncio.get_running_loop().time() + STARTUP_TIMEOUT
+                async with asyncio.timeout_at(deadline):
+                    upstream_reader, upstream_writer = await asyncio.open_connection(*target)
+                self.arbiter.check_holds(model)
+                pending = True
+                disconnect = asyncio.create_task(watch_disconnect(client_reader, upstream_writer))
+                lease.callback(disconnect.cancel)
+            else:
+                upstream_reader, upstream_writer = await asyncio.open_connection(*target)
             upstream_writer.write(forwarded_head)
             if buffered_wire_body is not None:
                 if buffered_wire_body:
                     upstream_writer.write(buffered_wire_body)
-                await upstream_writer.drain()
+                if dual_request:
+                    async with asyncio.timeout_at(deadline):
+                        await upstream_writer.drain()
+                else:
+                    await upstream_writer.drain()
+                del buffered_wire_body
                 body_task: asyncio.Task[None] | None = None
             else:
                 if initial_body:
@@ -693,8 +1022,13 @@ class ObserveProxy:
             sse_line_buf = bytearray()
 
             while True:
-                chunk = await upstream_reader.read(16384)
+                if dual_request and not headers_parsed:
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await upstream_reader.readuntil(b"\r\n\r\n")
+                else:
+                    chunk = await upstream_reader.read(16384)
                 if not chunk:
+                    pending = dual_request and disconnect.done()
                     break
                 now_ns = boottime_ns()
                 if not headers_parsed:
@@ -733,7 +1067,14 @@ class ObserveProxy:
                 body_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, OSError, asyncio.IncompleteReadError):
                     await body_task
-        except (OSError, asyncio.IncompleteReadError, ValueError):
+        except AdmissionDenied as error:
+            first_headers_ns = boottime_ns()
+            status_code = 503
+            gate_denied_reason = str(error)
+            with contextlib.suppress(OSError):
+                client_writer.write(build_gate_denied_response(gate_denied_reason, dual=self.arbiter is not None))
+                await client_writer.drain()
+        except CONTROL_ERRORS:
             if status_code is None:
                 with contextlib.suppress(OSError):
                     client_writer.write(
@@ -744,7 +1085,14 @@ class ObserveProxy:
         finally:
             if upstream_writer is not None:
                 with contextlib.suppress(OSError):
-                    upstream_writer.close()
+                    if pending:
+                        upstream_writer.transport.abort()
+                    else:
+                        upstream_writer.close()
+            if pending:
+                self.arbiter.needs_drain.add(target)
+            if lease is not None:
+                lease.close()
             with contextlib.suppress(OSError):
                 client_writer.close()
             if observe:
@@ -793,7 +1141,10 @@ class ObserveProxy:
 
 
 async def run_proxy(args: argparse.Namespace) -> None:
-    gates = ModelGateTable(Path(args.gates_config) if args.gates_config else None)
+    gates = ModelGateTable(
+        Path(args.gates_config) if args.gates_config else None,
+        os.environ.get("INFERNIX_VLLM_ROUTES"),
+    )
     proxy = ObserveProxy(
         listen_host=args.listen_host,
         listen_port=args.listen_port,
@@ -834,7 +1185,10 @@ def main() -> int:
     parser.add_argument("--cold-load-threshold-ms", type=int, default=1500)
     parser.add_argument("--retention-days", type=int, default=21)
     parser.add_argument("--max-bytes", type=int, default=134217728)
-    parser.add_argument("--gates-config", default=None)
+    parser.add_argument(
+        "--gates-config", default=None,
+        help="JSON model gates; add vllmUpstream, vllmModels, gpuLockPath and optional holdPaths for dual mode",
+    )
     args = parser.parse_args()
     asyncio.run(run_proxy(args))
     return 0

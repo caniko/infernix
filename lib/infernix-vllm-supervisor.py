@@ -214,8 +214,15 @@ class Supervisor:
                 del worker.inflight[fd]
                 worker.deadline = monotonic() + worker.model.get("ttlSeconds", 120)
         elif action == "reserve":
-            model, fd = arg
-            if self.unloads or self.closing:
+            model, fd, require_resident = arg
+            # A warm-only request must be first in the queue for the very
+            # next advance(), which pins its socket before checking the TTL.
+            if require_resident and (
+                not worker or worker.model is not model or not worker.ready
+                or worker.kill_at is not None or self.pending
+            ):
+                result.set_exception(Failure("gpu_unavailable"))
+            elif self.unloads or self.closing:
                 result.set_exception(Failure("unloading"))
             elif model is None and not worker:
                 result.set_exception(Failure("model_required", 400))
@@ -305,7 +312,8 @@ class Supervisor:
 
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-               "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host"}
+               "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host",
+               "x-infernix-require-resident"}
 
 
 def forwarded(headers):
@@ -329,12 +337,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self):
+        limit = BODY_LIMIT
+        if self.path.partition("?")[0] == "/v1/chat/completions":
+            # The public proxy caps the original JSON before nesting grammar.
+            limit += len(b'"structured_outputs":{}')
         try:
             if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
                 body = bytearray()
                 while True:
                     size = int(self.rfile.readline(1024).split(b";", 1)[0], 16)
-                    if size < 0 or len(body) + size > BODY_LIMIT:
+                    if size < 0 or len(body) + size > limit:
                         raise Failure("invalid_body_size", 413)
                     if not size:
                         return body
@@ -342,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                     if self.rfile.read(2) != b"\r\n":
                         raise ValueError
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= size <= BODY_LIMIT:
+            if not 0 <= size <= limit:
                 raise Failure("invalid_body_size", 413)
             body = self.rfile.read(size)
             if len(body) != size:
@@ -371,7 +383,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.dumps(data, separators=(",", ":")).encode()
             del data
         fd = self.connection.fileno()
-        worker, conn = supervisor.call("reserve", (model, fd))
+        require_resident = self.headers.get("X-Infernix-Require-Resident") == "true"
+        worker, conn = supervisor.call("reserve", (model, fd, require_resident))
         sent = False
         try:
             conn.request(self.command, self.path, body or None, dict(forwarded(self.headers)))

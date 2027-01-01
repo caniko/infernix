@@ -77,6 +77,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "image" in data:
+            self.reply(200, dict(size=len(data["image"]), grammar=data["structured_outputs"]["grammar"]))
+            return
         if not data.get("stream"):
             self.reply(200 if data["model"] == name else 404, dict(path=self.path, data=data, pid=os.getpid()))
             return
@@ -270,6 +273,38 @@ class SupervisorTest(unittest.TestCase):
         self.assert_released()
         self.assertEqual(self.post("b")[0], 200)
         self.assertEqual(len(self.starts()), 2)
+
+    def test_warm_dispatch_cannot_start_a_worker_after_ttl_or_switch_models(self):
+        def warm(name):
+            with closing(http.client.HTTPConnection(HOST, self.port, timeout=3)) as conn:
+                conn.request("POST", CHAT, json.dumps({"model": name}), {"X-Infernix-Require-Resident": "true"})
+                with conn.getresponse() as response:
+                    return response.status, response.getheader("X-Should-Retry"), json.loads(response.read())
+
+        pid = self.post("a")[1]["pid"]
+        self.assertEqual(warm("vision")[2]["pid"], pid)
+        self.assertEqual(warm("b")[:2], (503, "false"))
+        self.assertEqual(self.health()["active_model"], "a")
+        self.assertEqual(self.post("b")[0], 200)
+        self.wait_for(lambda: self.health()["state"] == "idle")
+        status, retry, data = warm("b")
+        self.assertEqual((status, retry, data["error"]["code"]), (503, "false", "gpu_unavailable"))
+        self.assertEqual(self.health()["state"], "idle")
+        self.assertEqual(len(self.starts()), 2)
+
+    def test_accepts_grammar_wrapper_on_full_size_chat(self):
+        original = b'{"model":"a","grammar":"x","image":""}'
+        size = (32 << 20) - len(original)
+        body = b'{"model":"a","structured_outputs":{"grammar":"x"},"image":"' + b"A" * size + b'"}'
+        with closing(http.client.HTTPConnection(HOST, self.port, timeout=6)) as conn:
+            conn.request("POST", CHAT + "?stream=false", body)
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read()), {"size": size, "grammar": "x"})
+        with closing(http.client.HTTPConnection(HOST, self.port, timeout=3)) as conn:
+            conn.request("POST", CHAT, headers={"Content-Length": str(len(body) + 1)})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 413)
 
     def test_request_during_idle_eviction_waits_for_exit(self):
         previous = self.post("stubborn")[1]["pid"]

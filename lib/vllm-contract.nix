@@ -44,11 +44,16 @@ let
 
   validWeights = files: let
     paths = map (entry: entry.file) files;
+    byPath = builtins.groupBy (path: path) paths;
+    hasFileAncestor = path: let
+      parent = builtins.dirOf path;
+    in
+      parent != "." && (builtins.hasAttr parent byPath || hasFileAncestor parent);
     weights = builtins.filter (matches ".+[.]safetensors") paths;
   in
     builtins.isList files
     && builtins.all isHfSnapshotFile files
-    && builtins.length (builtins.attrNames (builtins.groupBy (path: path) paths)) == builtins.length paths
+    && builtins.all (path: builtins.length byPath.${path} == 1 && !hasFileAncestor path) paths
     && builtins.elem "config.json" paths
     && weights != []
     && !builtins.any (matches ".*[.][gG][gG][uU][fF]") paths
@@ -122,10 +127,15 @@ in {
     unloadTimeoutSeconds = 15;
     urgentUnloadTimeoutSeconds = 5; # Total GameMode/image-run budget.
 
-    # The existing public POST /unload drains both engines under one deadline.
-    # Include mutex wait in that budget; fail closed if either remains active.
+    # GameMode (GET) and image-run (POST) must use :8013, never the internal
+    # llama-swap port. Drain both engines under one deadline including mutex
+    # wait; fail closed if either remains active.
+    publicUnload = {
+      methods = ["GET" "POST"];
+      path = "/unload";
+    };
     llamaSwapUnload = {
-      method = "POST";
+      method = "GET";
       path = "/unload";
     };
     supervisor = {
@@ -179,7 +189,14 @@ in {
       mutexScope = "node";
       holdPaths = ["/run/infernix-node/holds/gamemode"];
       # Keep the shared GPU lock until the worker has its own shared lease.
-      # Unload the other engine, not the target. Recheck holds before dispatch.
+      # Only a disabled peer can be skipped. Never credit peer memory.
+      # Preserve the observed proxy's effective free MiB for llama-swap:
+      # count only configured, evictable siblings without reservations.
+      # For a vLLM profile switch, drain the previous profile before measuring.
+      minFreeVramMiBAccounting = {
+        llama-server = "free-plus-evictableProcessNames";
+        vllm = "free-after-previous-profile-exit";
+      };
       steps = [
         "check-holds"
         "acquire-shared-gpu-lock-nonblocking"

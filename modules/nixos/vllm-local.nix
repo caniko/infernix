@@ -32,6 +32,11 @@
         type = types.str;
         description = "Absolute runtime path to <destDir>/<modelId>/<rev>, published with COMPLETE.json.";
       };
+      manifest = mkOption {
+        type = types.nullOr (types.attrsOf (pkgs.formats.json {}).type);
+        default = null;
+        description = "Expected COMPLETE.json for snapshots provisioned here or on another host.";
+      };
       maxModelLen = mkOption {type = types.ints.positive;};
       gpuMemoryUtilization = mkOption {
         type = types.addCheck types.float (n: n > 0.1 && n <= 0.95);
@@ -82,17 +87,18 @@
   fetchJobs = builtins.attrValues (config.services.infernix.modelFetch.jobs or {});
   jobs = builtins.filter (job: job.kind == "hf-snapshot") fetchJobs;
   jobsByDir = builtins.groupBy (job: "${toString job.destDir}/${job.modelId}/${job.rev}") jobs;
+  jobManifest = job: {
+    schemaVersion = 1;
+    inherit (job) repo modelId rev files;
+  };
   renderModel = model: let
     matches = jobsByDir.${model.snapshotDir} or [];
-    job = builtins.head matches;
+    manifest =
+      if matches == []
+      then model.manifest
+      else jobManifest (builtins.head matches);
   in
-    model
-    // lib.optionalAttrs (matches != []) {
-      manifest = {
-        schemaVersion = 1;
-        inherit (job) repo modelId rev files;
-      };
-    };
+    removeAttrs model ["manifest"] // lib.optionalAttrs (manifest != null) {inherit manifest;};
 in {
   options.services.infernix.vllmLocal = {
     enable = lib.mkEnableOption "on-demand offline vLLM serving";
@@ -197,9 +203,12 @@ in {
       {
         assertion = lib.all (model: let
           matches = jobsByDir.${model.snapshotDir} or [];
+          job = builtins.head matches;
         in
-          matches == [] || (builtins.length matches == 1 && (builtins.head matches).lockPath == cfg.modelLockPath)) models;
-        message = "vllmLocal and modelFetch must agree on one publisher and lock per snapshot.";
+          matches == []
+          || (builtins.length matches == 1 && job.lockPath == cfg.modelLockPath
+            && (model.manifest == null || model.manifest == jobManifest job))) models;
+        message = "vllmLocal and modelFetch must agree on one publisher, lock and manifest per snapshot.";
       }
       {
         assertion = cfg.port != cfg.childPort;

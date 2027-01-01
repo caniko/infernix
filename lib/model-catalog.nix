@@ -37,16 +37,19 @@
   renderLlamaSwapModel = modelsDir: name: model: let
     cleaned = stripPkl model;
     extraArgs = map (renderArg modelsDir) (cleaned.extraArgs or []);
-    extraFiles = map stripPkl (cleaned.extraFiles or []);
     projector = builtins.match ".* (--mmproj|-mm)(=| )(([^ ]*/)?mmproj[^ /]*[.]gguf) .*" " ${lib.concatStringsSep " " extraArgs} ";
+    pin = cleaned.pinnedProjectorSha256 or null;
+    isProjector = entry: projector != null && "${toString modelsDir}/${entry.file}" == builtins.elemAt projector 2;
+    files = map stripPkl (cleaned.extraFiles or []);
+    projectors = builtins.filter isProjector files;
     hasProjector =
-      projector
-      != null
-      && lib.any (entry:
-        "${toString modelsDir}/${entry.file}"
-        == builtins.elemAt projector 2
-        && (entry.sha256 or model.pinnedProjectorSha256) == model.pinnedProjectorSha256)
-      extraFiles;
+      builtins.length projectors == 1
+      && (let
+        digest = (builtins.head projectors).sha256 or null;
+      in
+        digest == null || lib.toLower digest == lib.toLower pin);
+    # Older catalogs pin the projector only at model level.
+    extraFiles = map (entry: entry // optionalAttrs (pin != null && isProjector entry) {sha256 = pin;}) files;
   in
     assert lib.assertMsg (!(builtins.elem "vision" (model.capabilities or [])) || hasProjector) "Vision model ${name} requires --mmproj pointing to a declared mmproj*.gguf in extraFiles.";
       {
@@ -68,14 +71,21 @@
     inherit (model) snapshot;
     servedName = model.name or name;
     revision = model.revision or null;
+    id = servedName + lib.optionalString (revision != null && revision != "") "@${revision}";
   in
     assert lib.assertMsg (contract.validVisionProfile model) "Invalid native vLLM snapshot for ${name}.";
       lib.filterAttrs (_: value: value != null) (removeAttrs (stripPkl snapshot) ["repo" "rev" "files"])
       // {
-        # Discovery advertises the served ID, not a separate revision field.
-        id = servedName + lib.optionalString (revision != null && revision != "") "@${revision}";
-        snapshotDir = "${toString rootDir}/${name}/${snapshot.rev}";
-        aliases = model.aliases or [];
+        inherit id;
+        snapshotDir = "${lib.removeSuffix "/" (toString rootDir)}/${name}/${snapshot.rev}";
+        manifest = {
+          schemaVersion = 1;
+          modelId = name;
+          inherit (snapshot) repo rev;
+          files = map (entry: {inherit (entry) file sizeBytes sha256;}) snapshot.files;
+        };
+        # The supervisor can accept fleet selectors before expanding them to id.
+        aliases = lib.remove id (lib.unique ([name servedName] ++ (model.aliases or []) ++ (model.fleetAliases or [])));
         ttlSeconds = model.ttl or contract.localArbitrationContract.idleTtlSeconds;
       };
 

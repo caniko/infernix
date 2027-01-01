@@ -157,6 +157,44 @@
       revision = "r1";
       aliases = ["camera"];
     };
+  localProfiles = {
+    enable = true;
+    package = pkgs.hello;
+    models = self.lib.modelCatalog.mkVllmLocalModels {inherit catalog host rootDir;};
+  };
+  snapshotJob = {
+    inherit (snapshot) repo rev files;
+    kind = "hf-snapshot";
+    description = "Vision fixture";
+    modelId = "vl";
+    destDir = "${rootDir}/";
+  };
+  standalone = evalHost {services.infernix.vllmLocal = localProfiles;};
+  drift = evalHost {
+    services.infernix = {
+      vllmLocal = localProfiles;
+      modelFetch.jobs.vision = snapshotJob // {repo = "example/other";};
+    };
+  };
+  projectorDigest = builtins.hashString "sha256" "projector";
+  projector = {
+    repo = "example/vision";
+    file = "mmproj.gguf";
+  };
+  ggufVision = extraFiles: self.lib.modelCatalog.mkLlamaSwapModels {
+    inherit host;
+    modelsDir = "/var/lib/gguf";
+    catalog.models.gguf =
+      vision
+      // {
+        inherit host extraFiles;
+        repo = "example/vision";
+        file = "vision.gguf";
+        ctxSize = 2048;
+        pinnedProjectorSha256 = projectorDigest;
+        extraArgs = ["--mmproj {modelsDir}/mmproj.gguf"];
+      };
+  };
   dual = evalHost {
     boot.loader.grub.devices = ["nodev"];
     fileSystems."/" = {
@@ -167,28 +205,25 @@
       llama-swap = {
         enable = true;
         modelsDir = "/var/lib/gguf";
-        models.text = {
-          repo = "example/text";
-          file = "text.gguf";
-          ctxSize = 2048;
+        models = ggufVision [(projector // {sha256 = projectorDigest;})] // {
+          text = {
+            repo = "example/text";
+            file = "text.gguf";
+            ctxSize = 2048;
+            aliases = ["lite"];
+          };
+        };
+        observeProxy.modelGates.text = {
+          minFreeVramMiB = 2048;
+          drmPciAddress = "0000:01:00.0";
         };
         observeProxy.modelGates."vision@r1" = {
           minFreeVramMiB = 4096;
           drmPciAddress = "0000:01:00.0";
         };
       };
-      modelFetch.jobs.vision = {
-        inherit (snapshot) repo rev files;
-        kind = "hf-snapshot";
-        description = "Vision fixture";
-        modelId = "vl";
-        destDir = rootDir;
-      };
-      vllmLocal = {
-        enable = true;
-        package = pkgs.hello;
-        models = self.lib.modelCatalog.mkVllmLocalModels {inherit catalog host rootDir;};
-      };
+      modelFetch.jobs.vision = snapshotJob;
+      vllmLocal = localProfiles;
       fleet = {
         nodes.local = {
           address = "127.0.0.1";
@@ -216,20 +251,10 @@
   };
   rejectsUnpinned = prefix:
     lib.any (a: !a.assertion && lib.hasPrefix "services.infernix.${prefix}.local.models.vl:" a.message) badVision.assertions;
-  missingProjector = self.lib.modelCatalog.mkLlamaSwapModels {
-    inherit host;
-    modelsDir = "/var/lib/gguf";
-    catalog.models.vl =
-      vision
-      // {
-        inherit host;
-        repo = "example/vision";
-        file = "vision.gguf";
-        ctxSize = 2048;
-        pinnedProjectorSha256 = builtins.hashString "sha256" "projector";
-        extraArgs = ["--mmproj {modelsDir}/mmproj.gguf"];
-      };
-  };
+  download = pkgs.writeShellScript "fixture-download" ''
+    set -eu
+    ${lib.replaceStrings ["/var/lib/gguf"] ["./gguf"] services.infernix-download.script}
+  '';
 
   rhubarbPkg = self.packages.${system}.rhubarb-lip-sync;
   helperGuardScript = self.lib.mkComfyuiMemoryGuard {
@@ -325,7 +350,11 @@ in
   assert lib.count (rule: lib.hasInfix modelLock rule) dual.systemd.tmpfiles.rules == 1;
   assert rejectsUnpinned "fleet.nodes";
   assert rejectsUnpinned "loadBalancer.backends";
-  assert !(builtins.tryEval missingProjector.vl).success;
+  assert lib.any (a: !a.assertion && lib.hasInfix "publisher, lock and manifest" a.message) drift.assertions;
+  assert !(builtins.tryEval (ggufVision []).gguf).success;
+  assert !(builtins.tryEval (ggufVision [(projector // {sha256 = builtins.hashString "sha256" "other";})]).gguf).success;
+  assert (builtins.head (ggufVision [projector]).gguf.extraFiles).sha256 == projectorDigest;
+  assert builtins.elem "infernix-download.service" services.llama-swap.requires;
   # rhubarb-lip-sync + lib exports
   assert rhubarbPkg.pname == "rhubarb-lip-sync";
   assert rhubarbPkg.version == "1.14.0";
@@ -376,14 +405,26 @@ in
             grep -Fq 'prefetch_profile' ${self.lib.animationPrefetchScript}
             grep -Fq 'prefetch_profile sam2-fixture' ${animationWorkerCfg.systemd.services.infernix-animation-provision.serviceConfig.ExecStart}
 
+            mkdir gguf
+            touch gguf/{text,vision}.gguf
+            printf projector > gguf/mmproj.gguf
+            ${download}
+            printf corrupt > gguf/mmproj.gguf
+            if ${download} 2>err; then
+              echo "accepted mismatched projector" >&2
+              exit 1
+            fi
+            grep -q 'SHA-256 mismatch:' err
+
             # Compare the actual service inputs, not just the module options.
             ${pkgs.python3}/bin/python3 - \
               ${lib.escapeShellArg proxy.environment.INFERNIX_VLLM_ROUTES} \
               ${lib.escapeShellArg proxy.serviceConfig.ExecStart} \
               ${lib.escapeShellArg supervisor.serviceConfig.ExecStart} \
               ${lib.escapeShellArg fetch.serviceConfig.ExecStart} \
-              ${lib.escapeShellArg services.infernix-lb.serviceConfig.ExecStart} <<'PY'
-      import json, shlex, sys, tomllib
+              ${lib.escapeShellArg services.infernix-lb.serviceConfig.ExecStart} \
+              ${lib.escapeShellArg standalone.systemd.services.infernix-vllm-local.serviceConfig.ExecStart} <<'PY'
+      import json, runpy, shlex, sys, tomllib
       from pathlib import Path
 
       def config(command, flag=None):
@@ -391,7 +432,9 @@ in
           return Path(args[args.index(flag) + 1 if flag else -1]).read_text()
 
       routes = json.loads(sys.argv[1])
-      gates = json.loads(config(sys.argv[2], "--gates-config"))
+      proxy = shlex.split(sys.argv[2])
+      gate_table = runpy.run_path(proxy[1])["ModelGateTable"]
+      gates = gate_table(Path(proxy[proxy.index("--gates-config") + 1]), sys.argv[1])
       local = json.loads(config(sys.argv[3], "--config"))
       job = json.loads(config(sys.argv[4]))
       backend, = tomllib.loads(config(sys.argv[5], "--config"))["backends"]
@@ -401,8 +444,10 @@ in
       assert advertised["backend"] == "vllm" and advertised["vision_mode"] == "native"
       assert advertised["supports_vision_input"] and "pinned_projector_sha256" not in advertised
       assert model["id"] == advertised["name"] + "@" + advertised["revision"] == "vision@r1"
-      assert routes["vllmModels"] == {model["id"]: ["camera"]}
-      assert gates["models"][model["id"]]["min_free_vram_mib"] == 4096
+      assert set(routes["vllmModels"][model["id"]]) == {"camera", "vl", "vision"}
+      assert gates.canonical("vl") == model["id"]
+      assert gates.by_model[model["id"]]["min_free_vram_mib"] == 4096
+      assert gates.canonical("lite") == "text" and gates.by_model["lite"]["min_free_vram_mib"] == 2048
       assert routes["vllmUpstream"] == f"http://{local['listenAddress']}:{local['port']}" == "http://127.0.0.1:18014"
       assert routes["gpuLockPath"] == local["gpuLockPath"] == "${gpuLock}"
       assert local["modelLockPath"] == "${modelLock}"
@@ -410,6 +455,7 @@ in
       assert job["publish"]["manifestName"] == "COMPLETE.json"
       assert model["snapshotDir"] == f"{job['publish']['destDir']}/{job['modelId']}/{job['rev']}"
       assert model["manifest"] == dict(schemaVersion=1, **{k: job[k] for k in ("repo", "rev", "modelId", "files")})
+      assert json.loads(config(sys.argv[6], "--config"))["models"][0]["manifest"] == model["manifest"]
       PY
 
             # Stage 0c behavioral tests against the real generated infernix-nodectl:

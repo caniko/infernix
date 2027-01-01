@@ -99,6 +99,16 @@
       };
       destDir = mkOption {
         type = types.path;
+        # Derive the publisher lock and the consumer lookup key from the same root.
+        apply = dir:
+          if !snapshot
+          then dir
+          else let
+            parts = lib.filter (part: part != "" && part != ".") (lib.splitString "/" (toString dir));
+          in
+            if parts == [] || builtins.elem ".." parts
+            then throw "hf-snapshot requires a non-root destDir without parent traversal"
+            else "/" + lib.concatStringsSep "/" parts;
         description = "Shared destination directory. Snapshots install under <destDir>/<modelId>/<rev>.";
       };
       manifestName = mkOption {

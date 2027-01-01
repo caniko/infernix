@@ -180,6 +180,15 @@ class ModelFetchTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual(outside.read_bytes(), b"first")
 
+    def test_unsafe_installed_shard_revokes_readiness(self):
+        self.provision()
+        shard = self.target / SHARD
+        shard.symlink_to(shard.rename(self.root / "outside"))
+        with self.assertRaisesRegex(SystemExit, "symlink"):
+            self.provision()
+        self.assertFalse(self.marker.exists())
+        self.download.assert_called_once()
+
     def test_reject_target_symlinks_including_ancestors_and_marker(self):
         self.provision()
         for path in (self.dest, self.target.parent, self.target, self.marker, self.target / "tokenizer", self.target / SHARD):

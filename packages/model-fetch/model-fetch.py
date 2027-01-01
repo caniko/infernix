@@ -346,15 +346,23 @@ def fetch_snapshot(job):
     make_directory(staging)
     snapshot_tree(staging)
     if target.is_symlink() or target.exists():
-        error = snapshot_error(target, manifest, installed=True)
+        # Never unlink through a redirected revision directory. Once inside a
+        # trusted directory, even a hard verification failure revokes readiness.
+        check_directory(target)
+        verified = False
+        try:
+            error = snapshot_error(target, manifest, installed=True)
+            verified = error is None
+        finally:
+            if not verified:
+                marker = target / MARKER
+                if not marker.is_symlink() and marker.is_file():
+                    marker.unlink()
+                    sync_directory(target)
         if not error:
             print(f"model-fetch: already provisioned {target}")
             return
         print(f"model-fetch: {error}; re-staging {target}")
-        marker = target / MARKER
-        if marker.is_file():
-            marker.unlink()
-            sync_directory(target)
 
     if staging.stat().st_dev != target.parent.stat().st_dev:
         fail("snapshot staging must be on the destination filesystem")

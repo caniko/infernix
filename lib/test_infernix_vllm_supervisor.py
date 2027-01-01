@@ -221,6 +221,7 @@ class SupervisorTest(unittest.TestCase):
         status, result = self.request("GET", "/v1/models")
         self.assertEqual((status, result["object"]), (200, "list"))
         self.assertEqual([m["id"] for m in result["data"]], [m["id"] for m in self.models])
+        self.assertEqual(result["data"][0]["infernix_aliases"], ["vision"])
         self.assertEqual(self.post("unknown")[0], 404)
         self.assertEqual(self.starts(), [])
         path = "/v1/embeddings?encoding=float"
@@ -238,6 +239,19 @@ class SupervisorTest(unittest.TestCase):
             "--mm-processor-kwargs", '{"crop":false}', "--enable-auto-tool-choice", "--tool-call-parser", "hermes",
             "--dtype", "bfloat16",
         ])
+
+    def test_vector_limits_before_reservation(self):
+        for path in ("/v1/embeddings?encoding=float", "/v1/rerank"):
+            for chunked in (False, True):
+                with closing(http.client.HTTPConnection(HOST, self.port, timeout=3)) as conn:
+                    if chunked:
+                        conn.request("POST", path, headers={"Transfer-Encoding": "chunked"})
+                        conn.send(b"200001\r\n")
+                    else:
+                        conn.request("POST", path, headers={"Content-Length": str(3 << 20)})
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 413)
+        self.assertEqual(self.starts(), [])
 
     def test_simultaneous_cold_start(self):
         with ThreadPoolExecutor(5) as pool:

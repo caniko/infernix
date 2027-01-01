@@ -555,11 +555,11 @@ class BodyTooLarge(ValueError):
     pass
 
 
-async def read_entity(reader: asyncio.StreamReader, headers: dict[str, str]) -> bytes | bytearray:
+async def read_entity(reader: asyncio.StreamReader, headers: dict[str, str], limit: int = BODY_LIMIT) -> bytes | bytearray:
     """Dual mode buffers one decoded entity, not a second copy of the chunk framing."""
     if "transfer-encoding" not in headers:
         size = int(headers.get("content-length", "0"))
-        if size > BODY_LIMIT:
+        if size > limit:
             raise BodyTooLarge
         return await reader.readexactly(size)
     if headers["transfer-encoding"].lower() != "chunked" or "content-length" in headers:
@@ -571,7 +571,7 @@ async def read_entity(reader: asyncio.StreamReader, headers: dict[str, str]) -> 
             while await reader.readuntil(b"\r\n") != b"\r\n":
                 pass
             return body
-        if len(body) + size > BODY_LIMIT:
+        if len(body) + size > limit:
             raise BodyTooLarge
         body.extend(await reader.readexactly(size))
         if await reader.readexactly(2) != b"\r\n":
@@ -714,7 +714,8 @@ class LocalArbiter:
             self.reserved_model = None
 
     async def read_inference(self, reader, headers, endpoint) -> tuple[str, bytes | bytearray]:
-        body = await read_entity(reader, headers)
+        small = endpoint in ("/v1/embeddings", "/v1/rerank", "/embedding", "/rerank")
+        body = await read_entity(reader, headers, 2 * 1024 * 1024 if small else BODY_LIMIT)
         payload = json.loads(body)
         model = payload.get("model") if isinstance(payload, dict) else None
         if not isinstance(model, str) or not model.strip():

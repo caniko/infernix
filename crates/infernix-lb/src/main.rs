@@ -1068,7 +1068,12 @@ mod tests {
             .route("/healthz", get(|| async { StatusCode::OK }))
             .route(
                 "/v1/models",
-                get(|| async { Json(json!({"data":[{"id":"qwen3-vl-8b"}]})) }),
+                get(|| async {
+                    Json(json!({"data":[
+                        {"id":"qwen3-vl-8b"},
+                        {"id":"qwen3-vl-8b@r1","infernix_aliases":["vlm"]}
+                    ]}))
+                }),
             )
             .route(
                 "/v1/chat/completions",
@@ -1140,7 +1145,8 @@ supports_vision_input = true
         use axum::http::Request;
         use tower::ServiceExt;
 
-        let (state, requests) = vision_state("backend = 'vllm'\nvision_mode = 'native'").await;
+        let (state, requests) =
+            vision_state("backend = 'vllm'\nvision_mode = 'native'\nrevision = 'r1'").await;
         let app = router(state);
         const MIB: usize = 1024 * 1024;
         let post = |path: &str, body: Vec<u8>| {
@@ -1152,15 +1158,17 @@ supports_vision_input = true
             )
         };
         let chat = "/v1/chat/completions";
-        // 12 MiB of raw image data expands to 16 MiB before the JSON envelope.
+        // Whitespace would disappear during serialization and hide model expansion.
         let mut body = Vec::with_capacity(32 * MIB);
         body.extend_from_slice(br#"{"model":"vlm","images":[""#);
-        body.resize(body.len() + 16 * MIB, b'A');
-        body.extend_from_slice(br#""]}"#);
-        body.resize(32 * MIB, b' ');
+        let suffix = br#""]}"#;
+        let image_len = 32 * MIB - body.len() - suffix.len();
+        body.resize(body.len() + image_len, b'A');
+        body.extend_from_slice(suffix);
         assert_eq!(post(chat, body).await.unwrap().status(), StatusCode::OK);
         let received = requests.lock().await;
-        assert_eq!(received[0]["images"][0].as_str().unwrap().len(), 16 * MIB);
+        assert_eq!(received[0]["model"], "vlm");
+        assert_eq!(received[0]["images"][0].as_str().unwrap().len(), image_len);
         drop(received);
 
         for (path, limit) in [

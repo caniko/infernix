@@ -338,10 +338,23 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.chat(LLAMA))[0], 200)
             self.assertEqual(self.events, [(VLLM, CHAT), (VLLM, "unload"), (LLAMA, CHAT)])
 
+    async def test_vector_limits_before_reservation(self):
+        for path in ("/v1/embeddings?encoding=float", "/v1/rerank", "/embedding", "/rerank"):
+            for framing in (b"Content-Length: 3145728\r\n\r\n", b"Transfer-Encoding: chunked\r\n\r\n200001\r\n"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+                self.addCleanup(writer.close)
+                writer.write(f"POST {path} HTTP/1.1\r\nHost: localhost\r\n".encode() + framing)
+                async with asyncio.timeout(2):
+                    self.assertTrue((await reader.readline()).startswith(b"HTTP/1.1 413 "))
+        self.assertEqual(self.events, [])
+        raw = json.dumps({"model": "vision", "input": "hello"}).encode().ljust(2 << 20)
+        self.assertEqual((await self.request("POST", "/v1/embeddings", raw, chunked=True))[0], 200)
+
     async def test_32_mib_multimodal_payload(self):
         asyncio.get_running_loop().slow_callback_duration = 2
         prefix = b'{"model":"qwen3-vl-4b","messages":[{"content":[{"image_url":{"url":"data:image/jpeg;base64,'
-        suffix = b'"}}]}]}'
+        # A literal non-BMP character widens CPython's entire decoded source.
+        suffix = '"}},{"text":"\U00010000"}]}]}'.encode()
         padding = (32 << 20) - len(prefix) - len(suffix)
         raw = b"".join((prefix, b"A" * (padding - padding % 4), suffix, b" " * (padding % 4)))
         self.assertEqual((await self.request("POST", CHAT, raw))[0], 200)

@@ -81,6 +81,12 @@
         type = types.str;
         description = "HuggingFace repo for this artifact.";
       };
+
+      sha256 = mkOption {
+        type = types.nullOr (types.strMatching "[0-9a-fA-F]{64}");
+        default = null;
+        description = "Verify this digest before accepting a cached or downloaded artifact.";
+      };
     };
   };
 
@@ -469,12 +475,14 @@ in {
       then null
       else
         pkgs.writeText "infernix-observe-proxy-gates.json" (builtins.toJSON {
-          models = lib.mapAttrs (name: gate: {
-            canonical_model =
+          models = lib.mapAttrs (name: gate: let
+            canonical =
               if gate.canonicalModel != null
               then gate.canonicalModel
               else name;
-            inherit (gate) aliases;
+          in {
+            canonical_model = canonical;
+            aliases = lib.unique (gate.aliases ++ (cfg.models.${canonical}.aliases or []));
             hold_paths = gate.holdPaths;
             gpu_lock_path = gate.gpuLockPath;
             drm_pci_address = gate.drmPciAddress;
@@ -521,6 +529,10 @@ in {
         };
     };
 
+    # A failed pin check must block startup, not just fail a wanted unit.
+    systemd.services.llama-swap.requires =
+      lib.optional (lib.any (f: (f.sha256 or null) != null) downloadFiles) "infernix-download.service";
+
     # GPU-specific systemd overrides
     systemd.services.llama-swap.serviceConfig =
       (gpuLib.systemdGpuOverrides {
@@ -543,13 +555,29 @@ in {
       hfDownload = {
         repo,
         file,
+        sha256 ? null,
       }: ''
-        if [ ! -f "${cfg.modelsDir}/${file}" ]; then
-          echo "Downloading ${file} from ${repo}"
+        dest=${lib.escapeShellArg "${cfg.modelsDir}/${file}"}
+        src="$dest"
+        if [ ! -f "$dest" ]; then
+          echo ${lib.escapeShellArg "Downloading ${file} from ${repo}"}
+          src=$(mktemp "$dest.XXXXXXXX")
+          trap 'rm -f -- "$src"' EXIT
           ${curl} -L --fail --progress-bar \
             ${authHeader} \
-            -o "${cfg.modelsDir}/${file}" \
-            "https://huggingface.co/${repo}/resolve/main/${file}"
+            -o "$src" \
+            ${lib.escapeShellArg "https://huggingface.co/${repo}/resolve/main/${file}"}
+        fi
+        ${optionalString (sha256 != null) ''
+          if ! printf '%s  %s\n' ${lib.toLower sha256} "$src" | ${pkgs.coreutils}/bin/sha256sum --check --status; then
+            echo "SHA-256 mismatch: $dest" >&2
+            exit 1
+          fi
+        ''}
+        if [ "$src" != "$dest" ]; then
+          chmod 0644 "$src"
+          mv -T -- "$src" "$dest"
+          trap - EXIT
         fi
       '';
     in {
@@ -605,7 +633,9 @@ in {
         RuntimeDirectory = "infernix-llama-swap-observe";
         RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";
-        MemoryMax = "128M";
+        # A 32 MiB JSON source can widen to four bytes per character while
+        # decoding, in addition to the request, parsed strings and grammar rewrite.
+        MemoryMax = "512M";
         MemorySwapMax = 0;
         NoNewPrivileges = true;
         ProtectHome = true;

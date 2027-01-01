@@ -63,7 +63,7 @@ def check_snapshot(model):
             raise ValueError("snapshot path contains a symlink")
         if not stat.S_ISREG(marker.lstat().st_mode):
             raise ValueError("invalid completion marker")
-        # When model-fetch owns this directory, bind readiness to its exact pins.
+        # The catalog can pin an externally provisioned snapshot, too.
         if "manifest" in model and json.loads(marker.read_bytes()) != model["manifest"]:
             raise ValueError("snapshot pins differ")
     except (OSError, ValueError) as error:
@@ -337,8 +337,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self):
-        limit = BODY_LIMIT
-        if self.path.partition("?")[0] == "/v1/chat/completions":
+        path = self.path.partition("?")[0]
+        limit = 2 * 1024 * 1024 if path in ("/v1/embeddings", "/v1/rerank") else BODY_LIMIT
+        if path == "/v1/chat/completions":
             # The public proxy caps the original JSON before nesting grammar.
             limit += len(b'"structured_outputs":{}')
         try:
@@ -380,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 model = supervisor.models[name]
                 if name != model["id"]:
                     data["model"] = model["id"]
-                    body = json.dumps(data, separators=(",", ":")).encode()
+                    body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
             del data
         fd = self.connection.fileno()
         require_resident = self.headers.get("X-Infernix-Require-Resident") == "true"
@@ -430,7 +431,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path == "/health":
                 self.respond(200, supervisor.call("health"))
             elif self.command == "GET" and path == "/v1/models":
-                models = [dict(id=m["id"], object="model", created=0, owned_by="infernix")
+                models = [dict(id=m["id"], object="model", created=0, owned_by="infernix",
+                               infernix_aliases=m.get("aliases", []))
                           for m in supervisor.config["models"]]
                 self.respond(200, dict(object="list", data=models))
             elif self.command == "POST" and path == "/internal/unload":

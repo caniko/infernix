@@ -47,6 +47,8 @@ pub struct GuardConfig {
     pub lease_timeout: Duration,
     pub lease_required: bool,
     pub llama_swap_url: Option<String>,
+    /// Full supervisor POST endpoint; leave unset when the public proxy drains both.
+    pub vllm_unload_url: Option<String>,
 }
 
 impl Default for GuardConfig {
@@ -68,6 +70,9 @@ impl Default for GuardConfig {
             lease_timeout: Duration::from_secs(10),
             lease_required: false,
             llama_swap_url: None,
+            vllm_unload_url: std::env::var("INFERNIX_VLLM_UNLOAD_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty()),
         }
     }
 }
@@ -467,13 +472,37 @@ pub async fn run_admission_probe(cfg: &GuardConfig) -> RunnerResult<()> {
     Ok(())
 }
 
-/// Best-effort llama-swap unload before GPU acquisition when configured.
+/// Both unloads share one best-effort deadline. Never send a second, unfenced
+/// unload after the public arbiter has drained both engines or refused a switch.
 pub async fn unload_llama_swap(client: &reqwest::Client, cfg: &GuardConfig) {
-    let Some(base) = cfg.llama_swap_url.as_deref() else {
-        return;
+    async fn post(client: &reqwest::Client, engine: &str, url: &str) -> Option<reqwest::Response> {
+        let response = client.post(url).send().await.ok();
+        if !response.as_ref().is_some_and(|r| r.status().is_success()) {
+            tracing::warn!(engine, "GPU unload request failed");
+        }
+        response
+    }
+
+    let unload = async {
+        if let Some(base) = &cfg.llama_swap_url {
+            let url = format!("{}/unload", base.trim_end_matches('/'));
+            if let Some(response) = post(client, "llama-swap", &url).await {
+                let headers = response.headers();
+                if headers.contains_key("x-infernix-unloaded")
+                    || (response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        && headers.get("x-should-retry").is_some_and(|v| v == "false"))
+                {
+                    return;
+                }
+            }
+        }
+        if let Some(url) = &cfg.vllm_unload_url {
+            let _ = post(client, "vllm-local", url).await;
+        }
     };
-    let url = format!("{}/unload", base.trim_end_matches('/'));
-    let _ = timeout(Duration::from_secs(5), client.post(&url).send()).await;
+    if timeout(Duration::from_secs(5), unload).await.is_err() {
+        tracing::warn!("GPU unload deadline expired");
+    }
 }
 
 /// Exclusive `flock` guard held across a host-local critical section.
@@ -931,4 +960,57 @@ pub fn verify_qwen_cgroup_limits(cgroup_dir: &Path, expected_memory: u64) -> Run
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::post};
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    #[tokio::test]
+    async fn unload_posts_to_configured_backends_even_if_one_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(post(move |uri: axum::http::Uri| async move {
+            tx.send(uri.path().to_owned()).unwrap();
+            match uri.path() {
+                "/busy/unload" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("x-should-retry", "false")],
+                ),
+                "/both/unload" => (StatusCode::OK, [("x-infernix-unloaded", "both")]),
+                _ => (StatusCode::SERVICE_UNAVAILABLE, [("x-test", "legacy")]),
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut cfg = GuardConfig {
+            llama_swap_url: Some(format!("{base}/")),
+            vllm_unload_url: None,
+            ..GuardConfig::default()
+        };
+        unload_llama_swap(&client, &cfg).await;
+        assert_eq!(rx.try_recv().unwrap(), "/unload");
+        assert!(rx.try_recv().is_err());
+
+        cfg.vllm_unload_url = Some(format!("{base}/internal/unload"));
+        unload_llama_swap(&client, &cfg).await;
+        let mut paths = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+        paths.sort();
+        assert_eq!(paths, ["/internal/unload", "/unload"]);
+
+        for prefix in ["busy", "both"] {
+            cfg.llama_swap_url = Some(format!("{base}/{prefix}"));
+            unload_llama_swap(&client, &cfg).await;
+            assert_eq!(rx.try_recv().unwrap(), format!("/{prefix}/unload"));
+            assert!(rx.try_recv().is_err());
+        }
+
+        cfg.llama_swap_url = None;
+        unload_llama_swap(&client, &cfg).await;
+        assert_eq!(rx.try_recv().unwrap(), "/internal/unload");
+        server.abort();
+    }
 }

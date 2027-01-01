@@ -1,6 +1,6 @@
 mod control;
 mod health;
-use control::{Deployment, Hub, HubConfig};
+use control::{Deployment, Hub, HubConfig, VisionMode};
 use health::{Decision, Snapshot};
 use std::sync::Mutex;
 use std::{
@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -72,6 +72,9 @@ struct BackendConfig {
 struct ModelConfig {
     id: String,
     name: String,
+    backend: Option<String>,
+    #[serde(default)]
+    vision_mode: Option<VisionMode>,
     #[serde(default)]
     aliases: Vec<String>,
     #[serde(default)]
@@ -182,7 +185,10 @@ fn router(state: AppState) -> Router {
         .route("/health", get(readiness))
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/v1/rerank", post(rerank))
         .with_state(state)
 }
@@ -731,6 +737,8 @@ mod tests {
         ModelConfig {
             id: "embed".to_string(),
             name: "qwen3-embedding-8b".to_string(),
+            backend: None,
+            vision_mode: None,
             aliases: vec!["qwen3-embedding".to_string()],
             capabilities: BTreeSet::from([Capability::Embeddings]),
             revision: String::new(),
@@ -841,6 +849,8 @@ mod tests {
         ModelConfig {
             id: "reranker".to_string(),
             name: name.to_string(),
+            backend: None,
+            vision_mode: None,
             aliases: vec!["rerank".to_string()],
             capabilities: BTreeSet::from([Capability::Rerank]),
             revision: String::new(),
@@ -1051,15 +1061,19 @@ mod tests {
         assert!(requests.lock().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn nix_generated_vision_config_accepts_image_chat_requests() {
+    async fn vision_state(fields: &str) -> (AppState, Arc<Mutex<Vec<Value>>>) {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured = Arc::clone(&requests);
         let app = Router::new()
             .route("/healthz", get(|| async { StatusCode::OK }))
             .route(
                 "/v1/models",
-                get(|| async { Json(json!({"data":[{"id":"qwen3-vl-8b"}]})) }),
+                get(|| async {
+                    Json(json!({"data":[
+                        {"id":"qwen3-vl-8b"},
+                        {"id":"qwen3-vl-8b@r1","infernix_aliases":["vlm"]}
+                    ]}))
+                }),
             )
             .route(
                 "/v1/chat/completions",
@@ -1069,7 +1083,8 @@ mod tests {
                         captured.lock().await.push(body);
                         Json(json!({"choices":[{"message":{"content":"ok"}}]}))
                     }
-                }),
+                })
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1099,9 +1114,8 @@ name = "qwen3-vl-8b"
 aliases = ["vlm"]
 capabilities = ["chat", "vision"]
 supports_vision_input = true
-pinned_projector_sha256 = "{}"
-"#,
-            "a".repeat(64)
+{fields}
+"#
         );
         let cfg: Config = toml::from_str(&toml_cfg).expect("parse generated TOML");
         control::validate(&cfg).expect("validate generated TOML");
@@ -1123,6 +1137,59 @@ pinned_projector_sha256 = "{}"
             backends,
         };
         health::refresh(&state, &Client::new()).await;
+        (state, requests)
+    }
+
+    #[tokio::test]
+    async fn only_chat_accepts_vision_payloads_up_to_32_mib() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (state, requests) =
+            vision_state("backend = 'vllm'\nvision_mode = 'native'\nrevision = 'r1'").await;
+        let app = router(state);
+        const MIB: usize = 1024 * 1024;
+        let post = |path: &str, body: Vec<u8>| {
+            app.clone().oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let chat = "/v1/chat/completions";
+        // Whitespace would disappear during serialization and hide model expansion.
+        let mut body = Vec::with_capacity(32 * MIB);
+        body.extend_from_slice(br#"{"model":"vlm","images":[""#);
+        let suffix = br#""]}"#;
+        let image_len = 32 * MIB - body.len() - suffix.len();
+        body.resize(body.len() + image_len, b'A');
+        body.extend_from_slice(suffix);
+        assert_eq!(post(chat, body).await.unwrap().status(), StatusCode::OK);
+        let received = requests.lock().await;
+        assert_eq!(received[0]["model"], "vlm");
+        assert_eq!(received[0]["images"][0].as_str().unwrap().len(), image_len);
+        drop(received);
+
+        for (path, limit) in [
+            (chat, 32 * MIB),
+            ("/v1/embeddings", 2 * MIB),
+            ("/v1/rerank", 2 * MIB),
+        ] {
+            let mut body = vec![b' '; limit + 1];
+            body[..2].copy_from_slice(b"{}");
+            assert_eq!(
+                post(path, body).await.unwrap().status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nix_generated_vision_config_accepts_image_chat_requests() {
+        let (state, requests) =
+            vision_state(&format!("pinned_projector_sha256 = '{}'", "a".repeat(64))).await;
 
         let response = chat_completions(
             State(state),

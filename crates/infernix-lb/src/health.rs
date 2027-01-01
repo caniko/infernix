@@ -151,13 +151,7 @@ impl ModelConfig {
             && (!has_image(body) || cap == Capability::Vision)
             && match cap {
                 Capability::Chat => true,
-                Capability::Vision => {
-                    self.supports_vision_input
-                        && self
-                            .pinned_projector_sha256
-                            .as_deref()
-                            .is_some_and(control::digest)
-                }
+                Capability::Vision => self.qualified_vision(),
                 Capability::Embeddings => match self.embedding_dimensions {
                     Some(d) => d > 0 && body.get("dimensions").is_none_or(|v| v == d),
                     None => self.revision.is_empty() && body.get("dimensions").is_none(),
@@ -353,13 +347,32 @@ async fn probe_liveness(client: &Client, b: &Backend, m: &ModelConfig) -> Result
             if !quant_ok {
                 return None;
             }
-            if m.revision.is_empty() {
-                (id == m.name).then(|| id.to_owned())
+            let matches = if m.revision.is_empty() {
+                id == m.name
             } else if let Some(rev) = row.get("revision") {
-                (id == m.name && rev == &m.revision).then(|| id.to_owned())
+                id == m.name && rev == &m.revision
             } else {
-                (id == expected_at_rev).then(|| id.to_owned())
+                id == expected_at_rev
+            };
+            if !matches {
+                return None;
             }
+            // A compact request can already fill the public body limit. Use
+            // the shortest shared selector; the supervisor expands it after
+            // admission. Other backends still receive the discovered ID.
+            let selector = if b.cfg.cluster.is_none() && m.backend.as_deref() == Some("vllm") {
+                row["infernix_aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() < id.len() && model_matches(m, s))
+                    .min_by_key(|s| s.len())
+                    .unwrap_or(id)
+            } else {
+                id
+            };
+            Some(selector.to_owned())
         })
     });
     Ok(matched)

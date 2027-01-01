@@ -7,7 +7,13 @@
   inherit (lib) concatStringsSep mkEnableOption mkIf mkOption types;
   cfg = config.services.infernix.node;
   defaultStateDir = "/run/infernix-node";
-  units = concatStringsSep " " (map lib.escapeShellArg cfg.units);
+  vllmUnit = "infernix-vllm-local.service";
+  vllmEnabled = config.services.infernix.vllmLocal.enable or false;
+  enabledUnits = lib.filter (unit: vllmEnabled || unit != vllmUnit);
+  managedUnits =
+    enabledUnits cfg.units
+    ++ lib.optional (vllmEnabled && !(builtins.elem vllmUnit cfg.units)) vllmUnit;
+  units = concatStringsSep " " (map lib.escapeShellArg managedUnits);
   batchUnits = concatStringsSep " " (map lib.escapeShellArg cfg.batchUnits);
 
   nodectl = pkgs.writeShellApplication {
@@ -209,8 +215,8 @@
     holds_dir = os.path.join(state_dir, "holds")
     healthUnits = ${builtins.toJSON (
       if cfg.healthUnits == null
-      then cfg.units
-      else cfg.healthUnits
+      then managedUnits
+      else enabledUnits cfg.healthUnits
     )}
 
     def units_active():
@@ -289,7 +295,7 @@ in {
       type = types.listOf types.str;
       default = [];
       example = ["llama-swap.service" "ollama.service"];
-      description = "Interactive/core systemd units stopped on `off` and started on `on` (never stopped by batch-only holds).";
+      description = "Interactive/core systemd units stopped on `off` and started on `on` (never stopped by batch-only holds). The local vLLM supervisor is managed automatically when enabled.";
     };
 
     batchUnits = mkOption {
@@ -302,8 +308,8 @@ in {
     healthUnits = mkOption {
       type = types.nullOr (types.listOf types.str);
       default = null;
-      example = ["llama-swap.service"];
-      description = "Systemd units required for /healthz to report healthy. Defaults to `units` when null. Set explicitly when some lifecycle units (e.g. optional backends) must not gate node health.";
+      example = ["llama-swap.service" "infernix-vllm-local.service"];
+      description = "Systemd units required for /healthz to report healthy. Defaults to all managed units when null. An explicit list can omit optional backends. The local vLLM unit is ignored when disabled.";
     };
 
     openFirewallInterfaces = mkOption {

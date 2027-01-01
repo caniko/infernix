@@ -22,6 +22,8 @@ Flow:
      always the last object to appear).
 
 Publish layouts:
+  - hf-snapshot: install an exact, pinned tree with COMPLETE.json under
+    <destDir>/<modelId>/<rev>, under the service's exclusive model lock.
   - dir-rename: staging renames to the final snapshot directory; the manifest
     lands at <finalDir>/ready.json.
   - file-move: each file renames into the shared models directory (keeping
@@ -30,12 +32,17 @@ Publish layouts:
     a crash can never leave a half-written manifest beside complete files.
 """
 
+import ctypes
 import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import sys
+import tempfile
+from pathlib import Path
 
 try:
     from huggingface_hub import snapshot_download
@@ -150,11 +157,244 @@ def verify_present_light(manifest, base_dir):
     return True
 
 
+MARKER = "COMPLETE.json"
+INDEX = "model.safetensors.index.json"
+
+
+def snapshot_manifest(job):
+    files = job.get("files")
+    if not isinstance(files, list) or not files:
+        fail("hf-snapshot requires a non-empty inventory")
+    if not isinstance(job.get("rev"), str) or not re.fullmatch(r"[0-9a-f]{40}", job["rev"]):
+        fail("hf-snapshot requires a pinned commit")
+    if not isinstance(job.get("modelId"), str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", job["modelId"]):
+        fail("invalid modelId")
+    if not isinstance(job.get("repo"), str) or not job["repo"]:
+        fail("missing repo")
+
+    names = set()
+    for entry in files:
+        if not isinstance(entry, dict) or entry.keys() != {"file", "sizeBytes", "sha256"}:
+            fail("expected exactly file, sizeBytes and sha256")
+        name = entry["file"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", name):
+            fail(f"invalid snapshot path: {name}")
+        parts = name.split("/")
+        reserved = ".." in name or "." in parts or parts[0] in (MARKER, ".cache")
+        if reserved or name.lower().endswith(".gguf") or name in names:
+            fail(f"invalid or duplicate snapshot path: {name}")
+        size, digest = entry["sizeBytes"], entry["sha256"]
+        if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            fail(f"invalid size or sha256 for {name}")
+        names.add(name)
+    if any(str(parent) in names for name in names for parent in Path(name).parents):
+        fail("snapshot file is also a directory")
+    weights = [name for name in names if name.endswith(".safetensors")]
+    if "config.json" not in names or not weights:
+        fail("snapshot requires config.json and Safetensors weights")
+    if INDEX not in names and (len(weights) > 1 or re.search(r"-of-[0-9]+\.safetensors$", weights[0])):
+        fail("sharded snapshot requires a pinned Safetensors index")
+    return {"schemaVersion": 1, "repo": job["repo"], "rev": job["rev"],
+            "modelId": job["modelId"], "files": files}
+
+
+def check_directory(path, *, create=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        path.mkdir()
+        info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        fail(f"not a real directory (symlink or non-directory): {path}")
+    # The lock serializes publishers, not arbitrary writers. Never descend
+    # through a component another user can replace during verification.
+    if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not (create and info.st_mode & stat.S_ISVTX)):
+        fail(f"untrusted snapshot directory: {path}")
+
+
+def make_directory(path):
+    if path.anchor != "/" or ".." in path.parts:
+        fail(f"expected absolute directory without traversal: {path}")
+    for part in (*reversed(path.parents), path):
+        check_directory(part, create=True)
+
+
+def snapshot_tree(root):
+    """Inspect every entry, including unexpected subtrees, without following links."""
+    files, dirs = set(), set()
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        check_directory(parent)
+        for path in parent.iterdir():
+            name = str(path.relative_to(root))
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                dirs.add(name)
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    fail(f"unsafe snapshot permissions: {path}")
+                files.add(name)
+            else:
+                fail(f"symlink or unsafe snapshot entry: {path}")
+    return files, dirs
+
+
+def read_snapshot_json(path):
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json.load(handle, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None
+
+
+def snapshot_error(root, manifest, installed):
+    files, dirs = snapshot_tree(root)
+    pins = manifest["files"]
+    expected = {entry["file"] for entry in pins}
+    if installed:
+        marker = read_snapshot_json(root / MARKER) if MARKER in files else None
+        if marker != manifest or type(marker["schemaVersion"]) is not int:
+            return "missing or mismatched completion marker"
+        if any(type(pin["sizeBytes"]) is not int for pin in marker["files"]):
+            return "invalid completion marker file size"
+        files.remove(MARKER)
+    elif ".cache" in dirs:
+        # local_dir creates Hub bookkeeping, not repository files. Allow
+        # only its lock/metadata for requested paths, never publish the cache.
+        metadata = {f".cache/huggingface/download/{name}.{suffix}"
+                    for name in expected for suffix in ("metadata", "lock")}
+        metadata.update(f".cache/huggingface/{name}" for name in (".gitignore", ".gitignore.lock", "CACHEDIR.TAG"))
+        if any(name.startswith(".cache/") and name not in metadata for name in files):
+            return "unexpected Hub cache file"
+        shutil.rmtree(root / ".cache")
+        files -= metadata
+        dirs = {name for name in dirs if name.split("/")[0] != ".cache"}
+    if files != expected:
+        return f"missing files: {expected - files}; unexpected files: {files - expected}"
+    if dirs != {str(p) for name in expected for p in Path(name).parents if p != Path(".")}:
+        return "unexpected snapshot directory"
+    for entry in pins:
+        path = root / entry["file"]
+        with path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size != entry["sizeBytes"]:
+                return f"size mismatch for {path}"
+            if hashlib.file_digest(handle, "sha256").hexdigest() != entry["sha256"]:
+                return f"sha256 mismatch for {path}"
+            if not installed:
+                os.fsync(handle.fileno())
+    if INDEX in expected:
+        index = read_snapshot_json(root / INDEX)
+        mapping = index.get("weight_map") if isinstance(index, dict) else None
+        shards = {name for name in expected if name.endswith(".safetensors")}
+        if not isinstance(mapping, dict) or not all(isinstance(v, str) for v in mapping.values()):
+            return "invalid Safetensors index weight map"
+        if set(mapping.values()) != shards:
+            return "Safetensors index does not match pinned shards"
+    if not installed:
+        for directory in sorted(dirs, reverse=True):
+            sync_directory(root / directory)
+    return None
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def install_snapshot(staged, target, manifest):
+    with tempfile.NamedTemporaryFile(mode="w", dir=staged, delete=False, encoding="utf-8") as handle:
+        json.dump(manifest, handle, sort_keys=True)
+        handle.flush()
+        os.fchmod(handle.fileno(), 0o644)
+        os.fsync(handle.fileno())
+    os.replace(handle.name, staged / MARKER)
+    sync_directory(staged)
+    if target.exists():
+        # Linux rename cannot replace a non-empty directory. Exchange the
+        # two trees in one operation; temporary-directory cleanup retires the old one.
+        check_directory(target)
+        libc = ctypes.CDLL(None, use_errno=True)
+        at_fdcwd, rename_exchange = -100, 2
+        if libc.renameat2(at_fdcwd, os.fsencode(staged), at_fdcwd, os.fsencode(target), rename_exchange):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), target)
+    else:
+        os.rename(staged, target)
+    sync_directory(target.parent)
+
+
+def fetch_snapshot(job):
+    manifest = snapshot_manifest(job)
+    target = Path(job["publish"]["destDir"]) / manifest["modelId"] / manifest["rev"]
+    staging = Path(job["stagingDir"])
+    if staging == target or staging in target.parents or target in staging.parents:
+        fail("staging and snapshot directories must be disjoint")
+    make_directory(target.parent)
+    make_directory(staging)
+    snapshot_tree(staging)
+    if target.is_symlink() or target.exists():
+        # Never unlink through a redirected revision directory. Once inside a
+        # trusted directory, even a hard verification failure revokes readiness.
+        check_directory(target)
+        verified = False
+        try:
+            error = snapshot_error(target, manifest, installed=True)
+            verified = error is None
+        finally:
+            if not verified:
+                marker = target / MARKER
+                if not marker.is_symlink() and marker.is_file():
+                    marker.unlink()
+                    sync_directory(target)
+        if not error:
+            print(f"model-fetch: already provisioned {target}")
+            return
+        print(f"model-fetch: {error}; re-staging {target}")
+
+    if staging.stat().st_dev != target.parent.stat().st_dev:
+        fail("snapshot staging must be on the destination filesystem")
+    total = sum(entry["sizeBytes"] for entry in manifest["files"])
+    reserve = job.get("reserveBytes", 10 * 1024**3)
+    if type(reserve) is not int or reserve < 0:
+        fail("invalid reserveBytes")
+    if shutil.disk_usage(staging).free < total + reserve:
+        fail(f"insufficient space in {staging}: need {total} payload + {reserve} reserve bytes")
+    with tempfile.TemporaryDirectory(dir=staging) as work:
+        staged = Path(work) / "snapshot"
+        staged.mkdir()
+        snapshot_download(
+            repo_id=manifest["repo"],
+            revision=manifest["rev"],
+            local_dir=str(staged),
+            allow_patterns=[entry["file"] for entry in manifest["files"]],
+        )
+        error = snapshot_error(staged, manifest, installed=False)
+        if error:
+            fail(error)
+        install_snapshot(staged, target, manifest)
+    print(f"model-fetch: published {target} ({total} bytes)")
+
+
 def main():
     if len(sys.argv) != 2:
         fail("usage: model-fetch <job.json>")
     with open(sys.argv[1], encoding="utf-8") as handle:
         job = json.load(handle)
+    if job["kind"] == "hf-snapshot":
+        return fetch_snapshot(job)
 
     repo = job["repo"]
     rev = job["rev"]
